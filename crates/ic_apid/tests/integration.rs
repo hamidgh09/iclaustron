@@ -101,6 +101,7 @@ use ic_apid::index_scan::ScanRange;
 use ic_apid::instructions::InstructionBuilder;
 use ic_apid::instructions::MemoryWidth;
 use ic_apid::key_op;
+use ic_apid::program::BitTest;
 use ic_apid::program::Cmp;
 use ic_apid::program::Cond;
 use ic_apid::program::Program;
@@ -15152,6 +15153,186 @@ fn col_a_loop_compares_a_column_of_characters() {
   // Row 3's c is NULL.
   assert_eq!(m.run(&program, 3), Err(6031));
   assert_eq!(w_of(3), 0);
+}
+
+// ---- the bits of a BIT column (phase 11.14) ----
+
+/// Make and fill the `bit_api` table: BIT columns of 5, 33, 40 and 64
+/// bits, so of one word, of two with one bit in the second, and of two
+/// whole. Row 5 is all NULLs and row 6 all zeros.
+fn fill_bit() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.bit_api;
+     CREATE TABLE {db}.bit_api (
+       id INT NOT NULL PRIMARY KEY,
+       f5 BIT(5), f33 BIT(33), f40 BIT(40), f64 BIT(64), val INT
+     ) ENGINE=NDB;
+     INSERT INTO {db}.bit_api VALUES
+       (1, b'00101', 0x100000001, 0x8000000001, 0x8000000000000001, 1),
+       (2, b'11111', 0x1FFFFFFFF, 0xFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 2),
+       (3, b'10000', 0x100000000, 0x8000000000, 0x8000000000000000, 3),
+       (4, b'00111', 0x0F0F0F0F1, 0x80F0F0F0F1, 0x0123456789ABCDEF, 4),
+       (5, NULL, NULL, NULL, NULL, 5),
+       (6, b'00000', 0, 0, 0, 6),
+       (7, b'01010', 0x0FFFFFFFE, 0x7FFFFFFFFE, 0x7FFFFFFFFFFFFFFE, 7);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// The ids MySQL finds in `bit_api` where `condition` holds.
+fn bit_sql(condition: &str) -> Vec<i64> {
+  let text = mysql(&format!(
+    "SELECT id FROM {}.bit_api WHERE {} ORDER BY id",
+    IC_IT_DB, condition
+  ))
+  .expect("the ids");
+  let mut ids: Vec<i64> = Vec::new();
+  for id in text.split_whitespace() {
+    ids.push(id.parse().expect("an id"));
+  }
+  ids
+}
+
+/// Every row of `bit_api` by its id, as the table's record lays it
+/// out.
+fn bit_rows(conn: &mut ApidConnection, t: &Table) -> Vec<(i64, Vec<u8>)> {
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .start_scan(scan, &ScanArgs::default())
+    .expect("start the scan");
+  let mut rows: Vec<(i64, Vec<u8>)> = Vec::new();
+  while conn.next_row(scan).expect("a row") {
+    let row = conn.scan_row(scan);
+    let id: i64 = t.get(row, "id").parse().expect("an id");
+    rows.push((id, row.to_vec()));
+  }
+  conn.free_scan(scan).expect("free the scan");
+  rows.sort();
+  rows
+}
+
+#[test]
+fn bit_a_scan_tests_the_bits_of_a_column_as_mysql_does() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_bit().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "bit_api");
+  let rows = bit_rows(&mut conn, &t);
+  assert_eq!(rows.len(), 7);
+  // What MySQL makes of each test, `m` the mask.
+  let tests: [(BitTest, &str); 4] = [
+    (BitTest::AllSet, "({c} & {m}) = {m}"),
+    (BitTest::NotAllSet, "({c} & {m}) <> {m}"),
+    (BitTest::NoneSet, "({c} & {m}) = 0"),
+    (BitTest::AnySet, "({c} & {m}) <> 0"),
+  ];
+  let scan_with = |conn: &mut ApidConnection, filter: &Arc<Program>| {
+    let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+    conn
+      .set_scan_program(scan, Some(filter))
+      .expect("the filter");
+    let (mut ids, _, error) = scan_ids(conn, &t, scan, &ScanArgs::default());
+    ids.sort_unstable();
+    assert!(error.is_none(), "{:?}", error);
+    conn.free_scan(scan).expect("free the scan");
+    ids
+  };
+
+  let mut found = 0;
+  for column in ["f5", "f33", "f40", "f64"] {
+    let id = t.def.field_id(column).expect("the column");
+    // Each row's value is a mask in turn, but row 5's NULL.
+    for (mask_id, mask) in &rows {
+      if *mask_id == 5 {
+        continue;
+      }
+      let m = format!(
+        "(SELECT {} + 0 FROM {}.bit_api WHERE id = {})",
+        column, IC_IT_DB, mask_id
+      );
+      for (test, sql) in tests {
+        let condition = sql.replace("{c}", column).replace("{m}", &m);
+        let expect = bit_sql(&condition);
+        // Row 5's NULL is found by none of them.
+        assert!(!expect.contains(&5), "{}", condition);
+        found += expect.len();
+        let said = format!("{} {:?} mask of row {}", column, test, mask_id);
+        // By an instruction that jumps to the ACCEPT.
+        let mut b = InstructionBuilder::new(&t.def);
+        let yes = b.label();
+        b.jump_if_bits(test, id, &t.rec, mask, yes);
+        b.refuse();
+        b.place(yes);
+        b.accept();
+        let filter = b.finish().expect("the filter");
+        assert_eq!(scan_with(&mut conn, &filter), expect, "{}", said);
+        // As a condition; and NOT of it finds the other rows that
+        // have a value.
+        for not in [false, true] {
+          let mut b = ProgramBuilder::new(&t.def);
+          let c = b.column(id);
+          let k = b.constant(&t.rec, mask, id);
+          let mut top = b.bit_test(test, c, k);
+          if not {
+            top = b.not(top);
+          }
+          let filter = b.finish(Some(top)).expect("the filter");
+          let mut wanted = expect.clone();
+          if not {
+            wanted = Vec::new();
+            for other in [1i64, 2, 3, 4, 6, 7] {
+              if !expect.contains(&other) {
+                wanted.push(other);
+              }
+            }
+          }
+          assert_eq!(scan_with(&mut conn, &filter), wanted, "{}", said);
+        }
+      }
+    }
+  }
+  // 4 columns, 6 masks, 6 rows with values: each is found by 2 of the
+  // 4 tests.
+  assert_eq!(found, 4 * 6 * 6 * 2);
+  assert_eq!(bit_sql("(f5 & b'00101') = b'00101'"), [1, 2, 4]);
+
+  // With another term, and with a NULL told apart: any bit of row 3's
+  // f40, its highest, or a NULL f40; and of those, val above 2.
+  let f40 = t.def.field_id("f40").expect("f40");
+  let val = t.def.field_id("val").expect("val");
+  let top_bit = &rows[2].1;
+  let mut b = ProgramBuilder::new(&t.def);
+  let c = b.column(f40);
+  let k = b.constant(&t.rec, top_bit, f40);
+  let any = b.bit_test(BitTest::AnySet, c, k);
+  let none = b.is_null(c);
+  let either = b.or(any, none);
+  let v = b.column(val);
+  let two = b.integer(2);
+  let above = b.compare(Cmp::Gt, v, two);
+  let top = b.and(either, above);
+  let filter = b.finish(Some(top)).expect("the filter");
+  assert_eq!(scan_with(&mut conn, &filter), [3, 4, 5]);
+  let mut b = InstructionBuilder::new(&t.def);
+  let yes = b.label();
+  let no = b.label();
+  b.jump_if_column_null(f40, yes);
+  b.jump_if_bits(BitTest::NoneSet, f40, &t.rec, top_bit, no);
+  b.place(yes);
+  b.read_column(0, val);
+  b.jump_if_integer(Cmp::Le, 0, 2, no);
+  b.accept();
+  b.place(no);
+  b.refuse();
+  let filter = b.finish().expect("the filter");
+  assert_eq!(scan_with(&mut conn, &filter), [3, 4, 5]);
 }
 
 // ---- AUTO_INCREMENT (phase 9.2a) ----

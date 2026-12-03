@@ -2630,9 +2630,32 @@ and 27), and the other builder's conditions are made of them.
   condition the same; two columns; NULL and not; three tests in one
   program; an update whose loop compares a string on each turn. The C
   API's program test compares through the header.
-- Not in it: a column compared with a value each operation sets
-  (the reference's `branch_col_eq_param`), and the tests of a
-  column's bits against a mask.
+- Not in it: a column compared with a parameter (the reference's
+  `branch_col_eq_param`, which its pushed joins fill and an
+  application does not), and the tests of a column's bits against a
+  mask (11.14).
+
+### 11.14 The bits of a BIT column (2026-12-03)
+
+The reference's four tests of a BIT column against a mask, in both
+builders. The data node has them for BIT alone; an integer column's
+bits go through a register, there as here.
+
+- `ProgramWriter`: comparisons 8 to 11 of the column test.
+- `ProgramBuilder`: `bit_test(test, a, mask)`, a condition, `BitTest`
+  its four tests; `not` and the NULL rule as for a LIKE.
+- `InstructionBuilder`: `jump_if_bits(test, column, rec, row, to)`.
+- C: `ic_program_bit_test`, `ic_instructions_jump_if_bits`,
+  `IC_BITS_ALL_SET`, `_NOT_ALL_SET`, `_NONE_SET`, `_ANY_SET`.
+- Tests. Unit: the words, bit 15 among them; each test and NOT of it
+  on the model, with all, some and none of the mask and a NULL; a
+  NULL mask; an OR with `is_null`; the bits past the column's last
+  put out; what the finish refuses. The tests' table has a BIT(12)
+  for it. Integration, `bit_`: BIT(5), BIT(33), BIT(40) and BIT(64),
+  each row's value a mask in turn, the four tests by an instruction,
+  as a condition and under NOT, the rows MySQL finds; a test joined
+  with another term and with a NULL told apart, in both builders. The
+  C API's program test tests bits through the header.
 
 ## Phase 12 — BLOB, TEXT and JSON (about 7 weeks)
 

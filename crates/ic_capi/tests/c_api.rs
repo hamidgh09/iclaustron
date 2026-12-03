@@ -1631,14 +1631,14 @@ fn c_api_index_scans_on_a_connection_and_through_an_executor() {
 }
 
 /// Rows in the `capi_prog` table: id 1 up, val ten times the id, cnt 0,
-/// tag "tag" and the id.
+/// tag "tag" and the id, flags the id as bits.
 const IC_IT_CAPI_PROG_ROWS: i64 = 10;
 
 fn setup_capi_prog_table() -> Option<()> {
   let mut values: Vec<String> = Vec::new();
   let mut id: i64 = 1;
   while id <= IC_IT_CAPI_PROG_ROWS {
-    values.push(format!("({}, {}, 0, 'tag{}')", id, id * 10, id));
+    values.push(format!("({}, {}, 0, 'tag{}', {})", id, id * 10, id, id));
     id += 1;
   }
   mysql(&format!(
@@ -1648,7 +1648,8 @@ fn setup_capi_prog_table() -> Option<()> {
        id INT NOT NULL PRIMARY KEY,
        val INT,
        cnt BIGINT UNSIGNED NOT NULL,
-       tag VARCHAR(8)
+       tag VARCHAR(8),
+       flags BIT(8)
      ) ENGINE=NDB;
      INSERT INTO {db}.capi_prog VALUES {values};",
     db = IC_IT_DB,
@@ -1884,6 +1885,93 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
     }
     ids.sort();
     assert_eq!(ids, [3, 4, 5, 6, 7, 8, 9], "tag from tag3 on");
+
+    // The bits of flags, a BIT(8) that holds the id, against row 3's
+    // as a mask: both of its bits as a condition, which ids 3 and 7
+    // have, and neither by an instruction, which ids 4 and 8 have.
+    assert_eq!(ic_apid_conn_start_scan(conn, scan, &args), 0);
+    let mut mask: Vec<u8> = Vec::new();
+    loop {
+      let ret = ic_apid_conn_next_row(conn, scan, &mut more);
+      assert_eq!(ret, 0, "next row: {}", message(ret));
+      if !more {
+        break;
+      }
+      let row = ic_apid_scan_row(conn, scan, &mut len);
+      if get(rec, row, len, id) == "3" {
+        mask = std::slice::from_raw_parts(row, len).to_vec();
+      }
+    }
+    assert_eq!(mask.len(), row_size);
+    let flags = field(table, "flags");
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, flags);
+    let both =
+      ic_program_constant(builder, rec, mask.as_ptr(), mask.len(), flags);
+    let all = ic_program_bit_test(builder, IC_BITS_ALL_SET, column, both);
+    assert_ne!(all, IC_PROGRAM_NONE);
+    let mut all_set: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish(builder, all, &mut all_set);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(
+      ic_program_bit_test(builder, 99, column, both),
+      IC_PROGRAM_NONE
+    );
+    // A column that is no BIT column fails the finish.
+    let number = ic_program_column(builder, val);
+    let none = ic_program_bit_test(builder, IC_BITS_ANY_SET, number, both);
+    let ret = ic_program_builder_finish(builder, none, &mut refused);
+    assert_eq!(ret, IC_ERROR_NOT_SUPPORTED);
+    ic_program_builder_free(builder);
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let yes = ic_instructions_label(steps);
+    let ret = ic_instructions_jump_if_bits(
+      steps,
+      IC_BITS_NONE_SET,
+      flags,
+      rec,
+      mask.as_ptr(),
+      mask.len(),
+      yes,
+    );
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_refuse(steps), 0);
+    assert_eq!(ic_instructions_place(steps, yes), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut none_set: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut none_set);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(
+      ic_instructions_jump_if_bits(
+        steps,
+        IC_BITS_NONE_SET,
+        flags,
+        std::ptr::null(),
+        mask.as_ptr(),
+        mask.len(),
+        yes
+      ),
+      IC_ERROR_NULL_POINTER
+    );
+    ic_instructions_free(steps);
+    for (program, expect) in [(all_set, [3i64, 7]), (none_set, [4, 8])] {
+      assert_eq!(ic_apid_conn_set_scan_program(conn, scan, program), 0);
+      assert_eq!(ic_apid_conn_start_scan(conn, scan, &args), 0);
+      let mut ids: Vec<i64> = Vec::new();
+      loop {
+        let ret = ic_apid_conn_next_row(conn, scan, &mut more);
+        assert_eq!(ret, 0, "next row: {}", message(ret));
+        if !more {
+          break;
+        }
+        let row = ic_apid_scan_row(conn, scan, &mut len);
+        ids.push(get(rec, row, len, id).parse().expect("an id"));
+      }
+      ids.sort();
+      assert_eq!(ids, expect, "the bits of flags");
+    }
+    ic_program_free(none_set);
+    ic_program_free(all_set);
     assert_eq!(ic_apid_conn_set_scan_program(conn, scan, filter), 0);
     ic_program_free(compared);
 

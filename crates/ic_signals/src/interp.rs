@@ -241,6 +241,17 @@ pub enum ColumnCmp {
   Like = 6,
   /// The column does not match the pattern.
   NotLike = 7,
+  /// Every bit of the value, a mask, is set in the column, a BIT
+  /// column: column AND mask = mask. A comparison of 8 or more sets
+  /// bit 15 of the word, which makes the instruction's number 64 more,
+  /// as the data node reads it.
+  AllSet = 8,
+  /// Some bit of the mask is not set in the column.
+  NotAllSet = 9,
+  /// No bit of the mask is set in the column: column AND mask = 0.
+  NoneSet = 10,
+  /// Some bit of the mask is set in the column.
+  AnySet = 11,
 }
 
 /// What a column test does when the column or the value is NULL, in
@@ -926,9 +937,8 @@ impl ProgramWriter {
   ) {
     let mut word = insn_word(insn) | ((null_rule as u32) << 6);
     word |= (cmp as u32) << 12;
-    // A comparison of 8 or more sets bit 15, which makes the
-    // instruction number 64 more; the bit masks that need it are for
-    // later, and ColumnCmp has none.
+    // A comparison of 8 or more, a test of bits, sets bit 15, which
+    // makes the instruction number 64 more.
     self.push_jump(word, to);
   }
 
@@ -1498,6 +1508,33 @@ mod tests {
     w.accept();
     let e = w.finish().expect_err("register");
     assert_eq!(e.code, err::IC_ERROR_CONDITION_TOO_COMPLEX);
+  }
+
+  #[test]
+  fn a_test_of_bits_sets_bit_15_of_a_column_test() {
+    // The data node reads a comparison of 8 to 11 with bit 15, which
+    // makes the instruction's number 87, 23 and 64.
+    for (cmp, number) in [
+      (ColumnCmp::AllSet, 8u32),
+      (ColumnCmp::NotAllSet, 9),
+      (ColumnCmp::NoneSet, 10),
+      (ColumnCmp::AnySet, 11),
+    ] {
+      let mut w = ProgramWriter::new();
+      let to = w.new_label();
+      w.test_column_value(cmp, NullRule::GoOn, 3, &[5, 0, 0, 0], to);
+      w.accept();
+      w.place(to);
+      w.accept();
+      w.finish().expect("finish");
+      let word = w.words()[0];
+      assert_eq!(word & 0x3F, IC_INSN_TEST_COLUMN_VALUE);
+      assert_eq!((word >> 12) & 0xF, number);
+      assert_ne!(word & 0x8000, 0);
+      assert_eq!((word >> 6) & 3, NullRule::GoOn as u32);
+      assert_eq!(word >> 16, 4);
+      assert_eq!(w.words()[1..3], [(3 << 16) | 4, 5]);
+    }
   }
 
   #[test]

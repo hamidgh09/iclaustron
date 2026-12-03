@@ -1259,6 +1259,21 @@ between them, without subroutine ids for the caller to keep:
   the data node's, as is the collation. In C, `ic_program_like(b, a,
   pattern, len)` and `ic_program_not_like`.
 
+- **The bits of a BIT column (phase 11.14, 2026-12-03)**:
+  `bit_test(test, a, mask)` on the builder, a condition, with
+  `BitTest::AllSet`, `NotAllSet`, `NoneSet` and `AnySet`, the four
+  the reference API has as `branch_col_and_mask_eq_mask`,
+  `_ne_mask`, `_eq_zero` and `_ne_zero` and its scan filter as
+  `COND_AND_EQ_MASK` and the rest. `a` is a BIT column and `mask` a
+  constant of its type, anything else failing the finish
+  (`IC_ERROR_NOT_SUPPORTED`, `IC_ERROR_NOT_COMPARABLE`): the data
+  node has the test for BIT alone. Each is one column test (chapter
+  05 §9.3), the test or its opposite by where it is to jump, with the
+  NULL rule a LIKE has; `not` turns `AllSet` into `NotAllSet` and
+  `NoneSet` into `AnySet`. The bits past the column's last are put
+  out of the mask. In C, `ic_program_bit_test(b, test, a, mask)` with
+  `IC_BITS_ALL_SET` and the rest.
+
 - **Products and divisions (phase 11.8, 2026-12-01)**: `multiply(a,
   b)`, `divide(a, b)` and `remainder(a, b)` on the builder, values as
   the bitwise ones are and worked out the same way; an integer of 0 to
@@ -1361,6 +1376,9 @@ seen by the author: its names and its shape are Q22.
   round as it is written. A NULL goes on, as for a pattern. A NULL
   value in the row is `IC_ERROR_BAD_PROGRAM`: the data node takes a
   value of no bytes for one, and the comparison would never hold.
+  Since phase 11.14, `jump_if_bits(test, column, rec, row, to)`, the
+  `BitTest` of the other builder on a BIT column, its mask taken as
+  `jump_if_column` takes its value.
 - **Endings**: `accept()`; `refuse()`, whose word is among those
   rewritten as the program goes out, 626 or 6000; `refuse_with(code)`,
   6001 to 6999, which makes the program one with codes of its own, so
@@ -1399,6 +1417,7 @@ each with `_integer`, `_jump`, `_jump_if`,
 `_jump_if_not_like` (`b, column, pattern, len, to`),
 `_jump_if_column` (`b, cmp, column, rec, row, len, to`),
 `_jump_if_columns`, `_jump_if_column_null`, `_jump_if_column_value`,
+`_jump_if_bits` (`b, test, column, rec, row, len, to`),
 `_copy`,
 `_jump_if_integer`, `_read_column_to_memory`, `_read_column_part`,
 `_load`, `_load_at`, `_store`, `_store_at` (each with an `IC_MEMORY_*`

@@ -2637,6 +2637,17 @@ a `BINARY(4)` of `ab`), `VARBINARY(300)` and a latin1 column with a
 latin1 pattern. A pattern that ends in `\` matches a value that ends
 in one.
 
+The tests of bits (comparisons 8 to 11), as read in the code and then
+seen on a 26.10 cluster (2026-12-03, phase 11.14): a comparison of 8
+or more sets bit 15 of word 1, which the data node reads as the
+instruction's number and 64, 87, and takes for the same test. Only
+BIT has the function; another type is error 40. The column and the
+mask are ANDed a word at a time, the mask as long as the column, in
+whole words. With a NULL column the NULL rule decides. On BIT(5),
+BIT(33), BIT(40) and BIT(64) each of the four found the rows MySQL
+finds with `(c & m) = m`, `<> m`, `= 0` and `<> 0`, a mask of no bits
+among the masks.
+
 Two words, and for 23 the value after them:
 
 - **Word 1**: the instruction; the NULL rule in bits 6–7; the
@@ -2652,7 +2663,9 @@ Two words, and for 23 the value after them:
   builder writes it; the wire has shown the variable one.
 
 The comparisons: 0 equal, 1 not equal, 2 less, 3 less or equal, 4
-greater, 5 greater or equal, 6 LIKE, 7 NOT LIKE, 8–11 bit masks (later).
+greater, 5 greater or equal, 6 LIKE, 7 NOT LIKE, and four of a BIT
+column's bits against the value, a mask: 8 all of the mask's set, 9
+not all, 10 none, 11 some.
 **The value comes first**: 2 jumps when the value is less than the
 column, that is, when the column is greater. For 27 the other column, in
 bits 0–15, stands where the value does. Strings compare by the column's

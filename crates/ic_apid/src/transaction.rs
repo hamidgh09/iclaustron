@@ -2838,7 +2838,7 @@ mod tests {
     let mut out: Vec<u32> = Vec::new();
     build_attr_section(&query, &flags, true, &mut out).expect("section");
     // Every column read, the program refusing with 626, nothing after.
-    let mut want = vec![1, p.words().len() as u32, 0, 0, 0, 0xfff0_0007];
+    let mut want = vec![1, p.words().len() as u32, 0, 0, 0, 0xfff0_0008];
     want.extend_from_slice(p.words());
     assert_eq!(out, want);
     assert_eq!(p.words(), [0x0003_0018, 0x0001_0000, 0x12, 0x0272_0013]);

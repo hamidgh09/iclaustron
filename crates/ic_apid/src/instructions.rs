@@ -63,6 +63,7 @@ use ic_signals::table_props;
 
 use crate::dict_cache::TableDef;
 use crate::program;
+use crate::program::BitTest;
 use crate::program::Cmp;
 use crate::program::Program;
 use crate::program::ProgramParts;
@@ -596,6 +597,57 @@ impl InstructionBuilder {
     self.ended = false;
   }
 
+  /// Jump to `to` if the bits of `column`, a BIT column, are against
+  /// a mask as `test` says: all, not all, none or any of the mask's
+  /// bits set in the column. The mask is the column's value in `row`,
+  /// a row laid out by `rec`, a record over the builder's table, copied
+  /// now. A NULL column goes on. A column that is no BIT column
+  /// (`IC_ERROR_NOT_SUPPORTED`) and a NULL in the row
+  /// (`IC_ERROR_BAD_PROGRAM`) are refused at the finish.
+  pub fn jump_if_bits(
+    &mut self,
+    test: BitTest,
+    column: u32,
+    rec: &Record,
+    row: &[u8],
+    to: Label,
+  ) {
+    if !self.check_any_column(column) {
+      return;
+    }
+    let mask = match self.table.field(column) {
+      Some(attr) if program::is_bits(attr) => {
+        match program::constant_of(&self.table, rec, row, column) {
+          Ok(Some(bytes)) if !bytes.is_empty() => {
+            Ok(program::mask_of(attr, &bytes))
+          }
+          Ok(_) => Err(err::IC_ERROR_BAD_PROGRAM),
+          Err(e) => Err(e.code),
+        }
+      }
+      _ => Err(err::IC_ERROR_NOT_SUPPORTED),
+    };
+    let mask = match mask {
+      Ok(mask) => mask,
+      Err(code) => {
+        self.fail(code);
+        return;
+      }
+    };
+    let to = match self.check_jump(to) {
+      Some(to) => to,
+      None => return,
+    };
+    self.w.test_column_value(
+      test.column_cmp(),
+      NullRule::GoOn,
+      column,
+      &mask,
+      to,
+    );
+    self.ended = false;
+  }
+
   /// Jump to `to` if column `a` compares with column `b` as `cmp`
   /// says, else go on, as it does where either is NULL. The two are of
   /// one type, length, precision, scale and collation, or the finish
@@ -1033,6 +1085,7 @@ mod tests {
   const BIG: u32 = 4;
   const N: u32 = 5;
   const W: u32 = 6;
+  const FLAGS: u32 = 7;
 
   /// w = val × n by adding val n times, refusing a row whose val is
   /// NULL and, with 6001, one whose n is negative.
@@ -1403,6 +1456,60 @@ mod tests {
     let p = b.finish().expect("finish");
     assert!(accepts(&p, Some(7), None));
     assert!(!accepts(&p, Some(10), None));
+  }
+
+  #[test]
+  fn the_bits_of_a_column_are_tested_against_a_mask() {
+    let t = test_table();
+    let rec = Record::default_for(&t, None).expect("record");
+    // A mask of 0x005 for flags, a BIT(12): what the row has past the
+    // column's twelfth bit is put out.
+    let mask = int_row(&rec, FLAGS, Some(0xF005));
+    let takes = |p: &Program, flags: Option<i64>| {
+      let row = [Some(1), None, None, None, None, Some(0), None, flags];
+      let (code, _) = run_model_code(p.words(), &row, &[0; 16]).expect("run");
+      code.is_none()
+    };
+    for (test, number, all, some, none) in [
+      (BitTest::AllSet, 8, true, false, false),
+      (BitTest::NotAllSet, 9, false, true, true),
+      (BitTest::NoneSet, 10, false, false, true),
+      (BitTest::AnySet, 11, true, true, false),
+    ] {
+      let mut b = InstructionBuilder::new(&t);
+      let hit = b.label();
+      b.jump_if_bits(test, FLAGS, &rec, &mask, hit);
+      b.refuse();
+      b.place(hit);
+      b.accept();
+      let p = b.finish().expect("finish");
+      // The test's number sets bit 15; a NULL goes on.
+      assert_eq!(p.words()[0], 0x0004_00D7 | (number << 12), "{:?}", test);
+      assert_eq!(p.words()[1..3], [(FLAGS << 16) | 4, 0x005]);
+      assert_eq!(takes(&p, Some(0xF0F)), all, "{:?}", test);
+      assert_eq!(takes(&p, Some(0x804)), some, "{:?}", test);
+      assert_eq!(takes(&p, Some(0xFF0)), none, "{:?}", test);
+      assert!(!takes(&p, None), "{:?}", test);
+      assert!(!p.writes());
+      assert!(check_program(&p, &t, false, false).is_ok());
+    }
+    // What the finish refuses: a column that is no BIT column, none at
+    // all, and a NULL for the mask.
+    let null = int_row(&rec, FLAGS, None);
+    let ten = int_row(&rec, VAL, Some(10));
+    let finish = |column: u32, row: &[u8]| {
+      let mut b = InstructionBuilder::new(&t);
+      let to = b.label();
+      b.jump_if_bits(BitTest::AnySet, column, &rec, row, to);
+      b.accept();
+      b.place(to);
+      b.accept();
+      b.finish().map(|_| ()).map_err(|e| e.code)
+    };
+    assert_eq!(finish(FLAGS, &mask), Ok(()));
+    assert_eq!(finish(VAL, &ten), Err(err::IC_ERROR_NOT_SUPPORTED));
+    assert_eq!(finish(99, &mask), Err(err::IC_ERROR_NO_SUCH_FIELD));
+    assert_eq!(finish(FLAGS, &null), Err(err::IC_ERROR_BAD_PROGRAM));
   }
 
   #[test]

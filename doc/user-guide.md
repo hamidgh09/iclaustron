@@ -606,7 +606,8 @@ bottom-up, each giving an id, and compiles them into a program:
 - conditions: `compare(cmp, a, b)` with `Cmp::Eq`, `Ne`, `Lt`, `Le`,
   `Gt` and `Ge` (`IC_CMP_EQ` and so on), `is_null(a)` and
   `is_not_null(a)`, `like(a, pattern)` and `not_like(a, pattern)`
-  ("Patterns" below), joined by `and(x, y)`, `or(x, y)` and `not(x)`;
+  ("Patterns" below), `bit_test(test, a, mask)` on a `BIT` column
+  ("The bits of a BIT column" below), joined by `and(x, y)`, `or(x, y)` and `not(x)`;
 - assignments, for an update: `assign(column, value)`, and
   `assign_if(column, value, cond)` for one that happens only where its
   own condition holds;
@@ -847,6 +848,30 @@ ret = ic_program_builder_finish(
   the rows whose column is empty, compare it with an empty constant.
   It is 65 535 bytes at most.
 
+**The bits of a BIT column.** A `BIT` column does not go into a
+register, so its bits are tested where it lies, against a mask:
+`bit_test(test, column, mask)` is a condition, and `test` one of
+
+| `BitTest` | C | true where |
+|---|---|---|
+| `AllSet` | `IC_BITS_ALL_SET` | every bit of the mask is set in the column |
+| `NotAllSet` | `IC_BITS_NOT_ALL_SET` | some bit of the mask is not set |
+| `NoneSet` | `IC_BITS_NONE_SET` | no bit of the mask is set |
+| `AnySet` | `IC_BITS_ANY_SET` | some bit of the mask is set |
+
+The mask is a `constant` of the column, or of another `BIT` column of
+its length: fill the column in a row as you fill it to write, and the
+bits set there are the mask. In SQL the four are `(c & m) = m`,
+`(c & m) <> m`, `(c & m) = 0` and `(c & m) <> 0`.
+
+- Only a `BIT` column is tested so (`IC_ERROR_NOT_SUPPORTED` at the
+  finish for another). The bits of an integer column are tested with
+  the bitwise values and a comparison.
+- A NULL column is unknown to all four, and so is a NULL mask: `not`
+  of a test does not find the row either; `is_null` does.
+- A mask of no bits is a mask: every column has all of its bits, and
+  none of them.
+
 **Bitwise values.** `bit_and`, `bit_or`, `bit_xor`, `bit_not`,
 `shift_left` and `shift_right` work on integers of 64 bits, as the sums
 do, and stand wherever a value does: compared in a condition, or
@@ -927,6 +952,9 @@ same way, with the same inputs.
   is refused at the finish. `jump_if_column_null(column, label)` and
   `jump_if_column_value(column, label)` tell a NULL column from one
   that holds a value;
+- the bits of a `BIT` column: `jump_if_bits(test, column, rec, row,
+  label)`, the mask the column's value in `row`, the tests those of
+  "The bits of a BIT column". A NULL column goes on;
 - `copy(dest, src)`, a register into another, NULL or unsigned as it
   is; and `jump_if_integer(cmp, reg, k, label)`, a register compared
   with an integer of 0 to 63 in one instruction, where `jump_if` needs

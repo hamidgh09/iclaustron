@@ -111,6 +111,41 @@ pub enum Cmp {
   Ge,
 }
 
+/// What a test of a BIT column's bits against a mask asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitTest {
+  /// Every bit of the mask is set in the column.
+  AllSet,
+  /// Some bit of the mask is not set in the column.
+  NotAllSet,
+  /// No bit of the mask is set in the column.
+  NoneSet,
+  /// Some bit of the mask is set in the column.
+  AnySet,
+}
+
+impl BitTest {
+  /// The test that is true exactly when this one is false; with a
+  /// NULL both are unknown.
+  fn negated(self) -> BitTest {
+    match self {
+      BitTest::AllSet => BitTest::NotAllSet,
+      BitTest::NotAllSet => BitTest::AllSet,
+      BitTest::NoneSet => BitTest::AnySet,
+      BitTest::AnySet => BitTest::NoneSet,
+    }
+  }
+
+  pub(crate) fn column_cmp(self) -> ColumnCmp {
+    match self {
+      BitTest::AllSet => ColumnCmp::AllSet,
+      BitTest::NotAllSet => ColumnCmp::NotAllSet,
+      BitTest::NoneSet => ColumnCmp::NoneSet,
+      BitTest::AnySet => ColumnCmp::AnySet,
+    }
+  }
+}
+
 impl Cmp {
   /// The comparison that is true exactly when this one is false; with
   /// a NULL both are unknown.
@@ -223,6 +258,8 @@ enum CondNode {
   IsNotNull(Value),
   /// A column and the pattern it is to match, one of the builder's.
   Like(Value, u32),
+  /// A BIT column and the mask its bits are tested against.
+  BitTest(BitTest, Value, Value),
   And(Cond, Cond),
   Or(Cond, Cond),
   Not(Cond),
@@ -440,6 +477,16 @@ impl ProgramBuilder {
   pub fn not_like(&mut self, a: Value, pattern: &[u8]) -> Cond {
     let like = self.like(a, pattern);
     self.push_cond(CondNode::Not(like))
+  }
+
+  /// What `test` says of the bits of `a`, a BIT column, against
+  /// `mask`, a [`constant`](Self::constant) of that column or of one of
+  /// its type: whether all, not all, none or any of the mask's bits are
+  /// set in the column. Unknown if the column or the mask is NULL.
+  pub fn bit_test(&mut self, test: BitTest, a: Value, mask: Value) -> Cond {
+    self.check_value(a);
+    self.check_value(mask);
+    self.push_cond(CondNode::BitTest(test, a, mask))
   }
 
   /// True if `a` is NULL.
@@ -1022,6 +1069,10 @@ impl<'a> Compiler<'a> {
       CondNode::IsNull(v) => self.null_test(v, !negated, to, when),
       CondNode::IsNotNull(v) => self.null_test(v, negated, to, when),
       CondNode::Like(v, pattern) => self.like(v, pattern, negated, to, when),
+      CondNode::BitTest(test, v, mask) => {
+        let test = if negated { test.negated() } else { test };
+        self.bit_test(test, v, mask, to, when)
+      }
       _ => Err(IcError::new(err::IC_ERROR_INCONSISTENT_DATA)),
     }
   }
@@ -1126,6 +1177,49 @@ impl<'a> Compiler<'a> {
       ColumnCmp::Like
     };
     self.w.test_column_value(cmp, rule, column, pattern, to);
+    Ok(())
+  }
+
+  /// A test of a BIT column's bits: one column test, the mask for its
+  /// value. A NULL column is unknown, as it is to a LIKE; so is a NULL
+  /// mask, which the row is not asked about.
+  fn bit_test(
+    &mut self,
+    test: BitTest,
+    v: Value,
+    mask: Value,
+    to: Label,
+    when: bool,
+  ) -> Result<(), IcError> {
+    let b = self.b;
+    let column = match b.values[v.0 as usize] {
+      ValueNode::Column(column) => column,
+      _ => return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED)),
+    };
+    let attr = self.attr(column)?;
+    if !is_bits(attr) {
+      return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
+    }
+    let (of, bytes) = match &b.values[mask.0 as usize] {
+      ValueNode::Constant { column, bytes } => (*column, bytes),
+      _ => return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED)),
+    };
+    self.same_type(column, of)?;
+    let bytes = match bytes {
+      Some(bytes) => mask_of(attr, bytes),
+      None => {
+        self.fixed(false, to, when);
+        return Ok(());
+      }
+    };
+    let (test, rule) = if when {
+      (test, NullRule::GoOn)
+    } else {
+      (test.negated(), NullRule::Jump)
+    };
+    self
+      .w
+      .test_column_value(test.column_cmp(), rule, column, &bytes, to);
     Ok(())
   }
 
@@ -1580,6 +1674,28 @@ pub(crate) fn is_integer(attr: &ColumnProps) -> bool {
     .contains(&attr.type_code)
 }
 
+/// The columns whose bits a mask tests: BIT.
+pub(crate) fn is_bits(attr: &ColumnProps) -> bool {
+  attr.type_code == table_props::IC_TYPE_BIT
+}
+
+/// A mask for a BIT column from `bytes`, a value of it: whole words,
+/// the bits past the column's last put out, as the data node expects
+/// of what it compares.
+pub(crate) fn mask_of(attr: &ColumnProps, bytes: &[u8]) -> Vec<u8> {
+  let mut mask = bytes.to_vec();
+  let used = (attr.length % 32) as usize;
+  let last = (attr.length / 32) as usize * 4;
+  if used != 0 && mask.len() >= last + 4 {
+    let mut word = [0u8; 4];
+    word.copy_from_slice(&mask[last..last + 4]);
+    let kept = u32::from_ne_bytes(word) & ((1u32 << used) - 1);
+    mask[last..last + 4].copy_from_slice(&kept.to_ne_bytes());
+    mask.truncate(last + 4);
+  }
+  mask
+}
+
 /// The columns a LIKE matches: characters and bytes, of a fixed size
 /// or with one or two length bytes.
 pub(crate) fn is_matched(attr: &ColumnProps) -> bool {
@@ -1710,6 +1826,7 @@ mod tests {
   const BIG: u32 = 4;
   const N: u32 = 5;
   const W: u32 = 6;
+  const FLAGS: u32 = 7;
 
   struct Column {
     name: &'static str,
@@ -1738,7 +1855,7 @@ mod tests {
     }
   }
 
-  const COLUMNS: [Column; 7] = [
+  const COLUMNS: [Column; 8] = [
     column("id", IC_TYPE_INT, 1, false),
     column("val", IC_TYPE_INT, 1, true),
     Column {
@@ -1756,6 +1873,7 @@ mod tests {
     column("big", IC_TYPE_BIGUNSIGNED, 1, true),
     column("n", IC_TYPE_INT, 1, false),
     column("w", IC_TYPE_INT, 1, true),
+    column("flags", table_props::IC_TYPE_BIT, 12, true),
   ];
 
   pub(super) fn table() -> Arc<TableDef> {
@@ -1942,6 +2060,121 @@ mod tests {
     assert_eq!(
       p.words(),
       [0x0004_1097, 0x0003_0004, 0x2020_3363, 0x12, 0x0272_0013]
+    );
+  }
+
+  /// Whether `words` accept a row whose flags are these.
+  fn takes_flags(words: &[u32], flags: Option<i64>) -> bool {
+    let row = [Some(1), None, None, None, None, Some(0), None, flags];
+    let (code, _) = run_code(words, &row, &[0; 16]).expect("run");
+    code.is_none()
+  }
+
+  #[test]
+  fn a_test_of_bits_is_a_column_test_with_a_mask() {
+    // flags, a BIT(12), has every bit of 0x005: the bits of the mask
+    // past the column's twelfth are put out, and the test is the other
+    // way round to the REFUSE, which a NULL goes to as well.
+    let mut f = Fixture::new();
+    let c = f.b.column(FLAGS);
+    let mask = f.bytes(FLAGS, &0x0000_F005u32.to_le_bytes());
+    let top = f.b.bit_test(BitTest::AllSet, c, mask);
+    let p = f.b.finish(Some(top)).expect("finish");
+    assert_eq!(
+      p.words(),
+      [0x0004_9097, (FLAGS << 16) | 4, 0x005, 0x12, 0x0272_0013]
+    );
+    // Each test, and NOT of it, on the model: all of 0x005 set, some
+    // of it, none of it, and a NULL, which is unknown to both.
+    for (test, all, some, none) in [
+      (BitTest::AllSet, true, false, false),
+      (BitTest::NotAllSet, false, true, true),
+      (BitTest::NoneSet, false, false, true),
+      (BitTest::AnySet, true, true, false),
+    ] {
+      for not in [false, true] {
+        let mut f = Fixture::new();
+        let c = f.b.column(FLAGS);
+        let mask = f.bytes(FLAGS, &5u32.to_le_bytes());
+        let mut top = f.b.bit_test(test, c, mask);
+        if not {
+          top = f.b.not(top);
+        }
+        let p = f.b.finish(Some(top)).expect("finish");
+        let said = format!("{:?} not {}", test, not);
+        assert_eq!(takes_flags(p.words(), Some(0xF0F)), all != not, "{}", said);
+        assert_eq!(
+          takes_flags(p.words(), Some(0x804)),
+          some != not,
+          "{}",
+          said
+        );
+        assert_eq!(
+          takes_flags(p.words(), Some(0xFF0)),
+          none != not,
+          "{}",
+          said
+        );
+        assert!(!takes_flags(p.words(), None), "{}", said);
+      }
+    }
+    // In an OR a NULL goes on to the other term.
+    let mut f = Fixture::new();
+    let c = f.b.column(FLAGS);
+    let mask = f.bytes(FLAGS, &5u32.to_le_bytes());
+    let any = f.b.bit_test(BitTest::AnySet, c, mask);
+    let none = f.b.is_null(c);
+    let top = f.b.or(any, none);
+    let p = f.b.finish(Some(top)).expect("finish");
+    assert!(takes_flags(p.words(), None));
+    assert!(takes_flags(p.words(), Some(1)));
+    assert!(!takes_flags(p.words(), Some(2)));
+    // A NULL mask is unknown for every row.
+    let mut f = Fixture::new();
+    let c = f.b.column(FLAGS);
+    let mask = f.null(FLAGS);
+    let top = f.b.bit_test(BitTest::NoneSet, c, mask);
+    let p = f.b.finish(Some(top)).expect("finish");
+    assert!(!takes_flags(p.words(), Some(0)));
+    assert!(!takes_flags(p.words(), None));
+
+    // What is no BIT column, no column, or no constant of its type.
+    let refused = |make: &dyn Fn(&mut Fixture) -> Cond| {
+      let mut f = Fixture::new();
+      let top = make(&mut f);
+      f.b.finish(Some(top)).map(|_| ()).map_err(|e| e.code)
+    };
+    assert_eq!(
+      refused(&|f| {
+        let c = f.b.column(VAL);
+        let mask = f.int(VAL, 5);
+        f.b.bit_test(BitTest::AnySet, c, mask)
+      }),
+      Err(err::IC_ERROR_NOT_SUPPORTED)
+    );
+    assert_eq!(
+      refused(&|f| {
+        let c = f.b.column(FLAGS);
+        let mask = f.b.integer(5);
+        f.b.bit_test(BitTest::AnySet, c, mask)
+      }),
+      Err(err::IC_ERROR_NOT_SUPPORTED)
+    );
+    assert_eq!(
+      refused(&|f| {
+        let c = f.b.integer(5);
+        let mask = f.bytes(FLAGS, &5u32.to_le_bytes());
+        f.b.bit_test(BitTest::AnySet, c, mask)
+      }),
+      Err(err::IC_ERROR_NOT_SUPPORTED)
+    );
+    assert_eq!(
+      refused(&|f| {
+        let c = f.b.column(FLAGS);
+        let mask = f.int(VAL, 5);
+        f.b.bit_test(BitTest::AnySet, c, mask)
+      }),
+      Err(err::IC_ERROR_NOT_COMPARABLE)
     );
   }
 
@@ -2903,10 +3136,11 @@ mod tests {
         }
         18 => return Ok((None, writes)),
         19 => return Ok((Some(field), Vec::new())),
-        23 | 27 => {
+        // 87 is 23 with a test of bits, whose number sets bit 15.
+        23 | 27 | 87 => {
           let w2 = words[pc + 1];
           let column = row[(w2 >> 16) as usize];
-          let (value, len) = if insn == 23 {
+          let (value, len) = if insn != 27 {
             let len = (w2 & 0xFFFF) as usize;
             if len != 4 {
               return Err(format!("value of {} bytes", len));
@@ -3141,7 +3375,12 @@ mod tests {
       2 => a < b,
       3 => a <= b,
       4 => a > b,
-      _ => a >= b,
+      5 => a >= b,
+      // The bits of a mask, `a`, in a column, `b`.
+      8 => b & a == a,
+      9 => b & a != a,
+      10 => b & a == 0,
+      _ => b & a != 0,
     }
   }
 
@@ -3157,6 +3396,12 @@ mod tests {
       ValueNode::Constant { column, bytes } => match bytes {
         Some(bytes) => {
           let attr = b.table.field(*column).expect("column");
+          if is_bits(attr) {
+            // The tests' BIT column is of one word.
+            let mut word = [0u8; 4];
+            word.copy_from_slice(&bytes[..4]);
+            return Some(i64::from(u32::from_le_bytes(word)));
+          }
           Some(integer_of(attr, bytes).expect("integer"))
         }
         None => None,
@@ -3205,6 +3450,7 @@ mod tests {
         Some(holds(index, x, y))
       }
       CondNode::Like(..) => panic!("the model has no characters"),
+      CondNode::BitTest(..) => panic!("the model's rows have no bits"),
       CondNode::IsNull(v) => Some(value_of(b, v, row, inputs).is_none()),
       CondNode::IsNotNull(v) => Some(value_of(b, v, row, inputs).is_some()),
       CondNode::And(x, y) => {

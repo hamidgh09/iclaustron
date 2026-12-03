@@ -50,6 +50,7 @@ use ic_apid::instructions::InstructionBuilder;
 use ic_apid::instructions::Label;
 use ic_apid::instructions::MemoryWidth;
 use ic_apid::key_op;
+use ic_apid::program::BitTest;
 use ic_apid::program::Cmp;
 use ic_apid::program::Cond;
 use ic_apid::program::Program;
@@ -396,6 +397,16 @@ pub const IC_CMP_LE: u32 = 3;
 pub const IC_CMP_GT: u32 = 4;
 /// Greater or equal.
 pub const IC_CMP_GE: u32 = 5;
+
+/// Every bit of the mask is set in the column, in a program's test of
+/// a BIT column's bits.
+pub const IC_BITS_ALL_SET: u32 = 0;
+/// Some bit of the mask is not set in the column.
+pub const IC_BITS_NOT_ALL_SET: u32 = 1;
+/// No bit of the mask is set in the column.
+pub const IC_BITS_NONE_SET: u32 = 2;
+/// Some bit of the mask is set in the column.
+pub const IC_BITS_ANY_SET: u32 = 3;
 /// The inputs an operation gives its program, numbered from 0.
 pub const IC_PROGRAM_INPUTS: u32 = 16;
 /// The registers a program written an instruction at a time has,
@@ -6688,6 +6699,16 @@ fn cmp_from_c(value: u32) -> Option<Cmp> {
   }
 }
 
+fn bit_test_from_c(value: u32) -> Option<BitTest> {
+  match value {
+    IC_BITS_ALL_SET => Some(BitTest::AllSet),
+    IC_BITS_NOT_ALL_SET => Some(BitTest::NotAllSet),
+    IC_BITS_NONE_SET => Some(BitTest::NoneSet),
+    IC_BITS_ANY_SET => Some(BitTest::AnySet),
+    _ => None,
+  }
+}
+
 /// Run `f` on the builder a handle names, giving the id it makes, or
 /// `IC_PROGRAM_NONE` for a null builder or a panic.
 ///
@@ -7040,6 +7061,31 @@ pub unsafe extern "C" fn ic_program_compare(
   let (a, b) = (Value::from_u32(a), Value::from_u32(b));
   // SAFETY: the caller's promise.
   unsafe { on_builder(builder, |pb| pb.compare(cmp, a, b).as_u32()) }
+}
+
+/// What `test`, one of the `IC_BITS_*` values, says of the bits of
+/// `a`, a BIT column, against `mask`, an `ic_program_constant` of that
+/// column or of one of its type; unknown if the column or the mask is
+/// NULL. A value that is no BIT column and a mask that is no such
+/// constant fail the finish. `IC_PROGRAM_NONE` for another `test`.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_bit_test(
+  builder: *mut IcProgramBuilder,
+  test: u32,
+  a: IcProgramValue,
+  mask: IcProgramValue,
+) -> IcProgramCond {
+  let test = match bit_test_from_c(test) {
+    Some(test) => test,
+    None => return IC_PROGRAM_NONE,
+  };
+  let (a, mask) = (Value::from_u32(a), Value::from_u32(mask));
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.bit_test(test, a, mask).as_u32()) }
 }
 
 /// True if `a`, a column of characters or of bytes, matches the
@@ -7965,6 +8011,45 @@ pub unsafe extern "C" fn ic_instructions_jump_if_column(
     on_instructions(builder, |i| match cmp_from_c(cmp) {
       Some(cmp) => {
         i.jump_if_column(cmp, column, rec, bytes, Label::from_u32(to))
+      }
+      // No register is the ninth: the builder keeps the error.
+      None => i.set_null(IC_PROGRAM_REGISTERS),
+    })
+  }
+}
+
+/// Jump to `to` if the bits of `column`, a BIT column, are against a
+/// mask as `test` says, an `IC_BITS_*`; else go on, as a NULL column
+/// does. The mask is the column's value in `row`, a row of `len` bytes
+/// laid out by `rec`, a record over the builder's table, copied now. A
+/// column that is no BIT column and a NULL in the row fail the finish.
+/// `IC_ERROR_NULL_POINTER` for a null `rec`.
+///
+/// # Safety
+///
+/// As `ic_instructions_jump_if_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_bits(
+  builder: *mut IcInstructionBuilder,
+  test: u32,
+  column: u32,
+  rec: *const IcRecord,
+  row: *const u8,
+  len: usize,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let rec = match unsafe { record_of(rec) } {
+    Some(rec) => rec,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  // SAFETY: the caller's promise.
+  let bytes = unsafe { row_arg(row, len) };
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| match bit_test_from_c(test) {
+      Some(test) => {
+        i.jump_if_bits(test, column, rec, bytes, Label::from_u32(to))
       }
       // No register is the ninth: the builder keeps the error.
       None => i.set_null(IC_PROGRAM_REGISTERS),

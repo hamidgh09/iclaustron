@@ -836,6 +836,27 @@
 #define IC_CMP_GE 5
 
 /*
+ Every bit of the mask is set in the column, in a program's test of
+ a BIT column's bits.
+ */
+#define IC_BITS_ALL_SET 0
+
+/*
+ Some bit of the mask is not set in the column.
+ */
+#define IC_BITS_NOT_ALL_SET 1
+
+/*
+ No bit of the mask is set in the column.
+ */
+#define IC_BITS_NONE_SET 2
+
+/*
+ Some bit of the mask is set in the column.
+ */
+#define IC_BITS_ANY_SET 3
+
+/*
  The inputs an operation gives its program, numbered from 0.
  */
 #define IC_PROGRAM_INPUTS 16
@@ -4070,6 +4091,22 @@ IC_PROGRAM_COND ic_program_compare(IC_PROGRAM_BUILDER *builder,
                                    IC_PROGRAM_VALUE b);
 
 /*
+ What `test`, one of the `IC_BITS_*` values, says of the bits of
+ `a`, a BIT column, against `mask`, an `ic_program_constant` of that
+ column or of one of its type; unknown if the column or the mask is
+ NULL. A value that is no BIT column and a mask that is no such
+ constant fail the finish. `IC_PROGRAM_NONE` for another `test`.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_COND ic_program_bit_test(IC_PROGRAM_BUILDER *builder,
+                                    uint32_t test,
+                                    IC_PROGRAM_VALUE a,
+                                    IC_PROGRAM_VALUE mask);
+
+/*
  True if `a`, a column of characters or of bytes, matches the
  `len` bytes of `pattern` as SQL's LIKE has it; unknown if the column
  is NULL. In the pattern `%` stands for any characters, `_` for one,
@@ -4668,6 +4705,26 @@ int32_t ic_instructions_jump_if_column(IC_INSTRUCTION_BUILDER *builder,
                                        const uint8_t *row,
                                        size_t len,
                                        IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if the bits of `column`, a BIT column, are against a
+ mask as `test` says, an `IC_BITS_*`; else go on, as a NULL column
+ does. The mask is the column's value in `row`, a row of `len` bytes
+ laid out by `rec`, a record over the builder's table, copied now. A
+ column that is no BIT column and a NULL in the row fail the finish.
+ `IC_ERROR_NULL_POINTER` for a null `rec`.
+
+ # Safety
+
+ As `ic_instructions_jump_if_column`.
+ */
+int32_t ic_instructions_jump_if_bits(IC_INSTRUCTION_BUILDER *builder,
+                                     uint32_t test,
+                                     uint32_t column,
+                                     const IC_RECORD *rec,
+                                     const uint8_t *row,
+                                     size_t len,
+                                     IC_PROGRAM_LABEL to);
 
 /*
  Jump to `to` if column `a` compares with column `b` as `cmp` says,
