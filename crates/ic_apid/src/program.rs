@@ -85,6 +85,8 @@ use crate::row_codec;
 /// The inputs an operation gives its program, each a signed integer of
 /// 64 bits.
 pub const IC_PROGRAM_INPUTS: u32 = interp::IC_INTERP_INPUTS;
+/// The outputs a program may give its operation.
+pub const IC_PROGRAM_OUTPUTS: u32 = interp::IC_INTERP_OUTPUTS;
 
 /// The longest program, in words: the data node takes a column section
 /// of fewer than 32 768 words in all.
@@ -315,6 +317,8 @@ pub struct ProgramBuilder {
   checks: Vec<Check>,
   /// Where a scan stops in a fragment.
   stop: Option<Cond>,
+  /// The outputs and the values they are given.
+  outputs: Vec<(u32, Value)>,
   error: Option<IcError>,
 }
 
@@ -329,6 +333,7 @@ impl ProgramBuilder {
       assignments: Vec::new(),
       checks: Vec::new(),
       stop: None,
+      outputs: Vec::new(),
       error: None,
     }
   }
@@ -559,6 +564,28 @@ impl ProgramBuilder {
     });
   }
 
+  /// Output `output`, 0 to 15, = `value`, once the program's condition
+  /// has passed and before its assignments, so that a column read for
+  /// it is as the row had it. The operation reads it back: a key
+  /// operation's query has it (`ApidQuery::output`), and a scan has it
+  /// for each row. The value must not be NULL: a NULL fails the
+  /// program (878). An output is given once, and its number is one
+  /// (`IC_ERROR_BAD_PROGRAM` otherwise).
+  pub fn output(&mut self, output: u32, value: Value) {
+    self.check_value(value);
+    let mut given = false;
+    for (other, _) in &self.outputs {
+      if *other == output {
+        given = true;
+      }
+    }
+    if output >= IC_PROGRAM_OUTPUTS || given {
+      self.fail(err::IC_ERROR_BAD_PROGRAM);
+      return;
+    }
+    self.outputs.push((output, value));
+  }
+
   /// A scan stops in a fragment after the first row there that passes
   /// the program's condition and has `condition` true: the row is
   /// returned and is its fragment's last. The scan's other fragments go
@@ -639,6 +666,10 @@ impl ProgramBuilder {
       return Err(IcError::new(err::IC_ERROR_CONDITION_TOO_COMPLEX));
     }
     c.w.finish()?;
+    let mut outputs: u32 = 0;
+    for (output, _) in &self.outputs {
+      outputs |= 1 << output;
+    }
     Ok(Arc::new(Program {
       table: Arc::clone(&self.table),
       code: c.w.words().to_vec(),
@@ -648,6 +679,7 @@ impl ProgramBuilder {
       writes: !self.assignments.is_empty(),
       own_codes: !self.checks.is_empty(),
       stops: self.stop.is_some(),
+      outputs,
       uses_disk: self.uses_disk(),
     }))
   }
@@ -754,6 +786,8 @@ pub struct Program {
   own_codes: bool,
   /// It ends a fragment at a row.
   stops: bool,
+  /// The outputs it writes, a bit each.
+  outputs: u32,
   /// It reads or assigns a column kept on disk.
   uses_disk: bool,
 }
@@ -768,6 +802,7 @@ pub(crate) struct ProgramParts {
   pub(crate) writes: bool,
   pub(crate) own_codes: bool,
   pub(crate) stops: bool,
+  pub(crate) outputs: u32,
   pub(crate) uses_disk: bool,
 }
 
@@ -784,6 +819,7 @@ impl Program {
       writes: parts.writes,
       own_codes: parts.own_codes,
       stops: parts.stops,
+      outputs: parts.outputs,
       uses_disk: parts.uses_disk,
     }
   }
@@ -826,6 +862,19 @@ impl Program {
   /// §7.2, flag 9).
   pub fn uses_disk(&self) -> bool {
     self.uses_disk
+  }
+
+  /// The outputs it writes, a bit each, output 0 the lowest: an
+  /// operation reads these back once the program has passed its row.
+  /// Each must be written on every way through the program that
+  /// accepts: one left unwritten fails the operation (946).
+  pub fn outputs(&self) -> u32 {
+    self.outputs
+  }
+
+  /// The reads of its outputs, appended to `out`.
+  pub(crate) fn output_reads_into(&self, out: &mut Vec<u32>) {
+    interp::output_reads_into(self.outputs, out);
   }
 
   /// The inputs it reads, a bit each: an operation sends these.
@@ -896,6 +945,8 @@ impl<'b> Section<'b> {
   }
 }
 
+pub(crate) use interp::split_outputs;
+
 /// A scan's column section with `program` as its filter, into `out`,
 /// cleared first: the inputs it reads from `inputs` and `read`, what a
 /// key read of the same record sends; the program, refusing with 626,
@@ -909,6 +960,9 @@ pub(crate) fn scan_section_into(
 ) {
   let mut section = Section::new(out);
   program.inputs_into(inputs, section.out());
+  // A scan reads once its program has run: the outputs come first in
+  // each row.
+  program.output_reads_into(section.out());
   section.out().extend_from_slice(read);
   section.end_part();
   program.code_into(interp::IC_REFUSE_NO_ROW, section.out());
@@ -1599,6 +1653,11 @@ impl<'a> Compiler<'a> {
 
   fn assignments(&mut self) -> Result<(), IcError> {
     let b = self.b;
+    // The outputs first, from the row as it was.
+    for (output, value) in &b.outputs {
+      self.eval(*value, 0, 0)?;
+      self.w.write_output(*output, 0);
+    }
     let mut assigned: Vec<u32> = Vec::new();
     for a in &b.assignments {
       if assigned.contains(&a.column) {
@@ -2527,6 +2586,79 @@ mod tests {
   }
 
   #[test]
+  fn an_output_is_given_once_the_row_has_passed() {
+    // Output 3 = val: the column into R0, and R0 out, before the
+    // ACCEPT.
+    let mut f = Fixture::new();
+    let v = f.b.column(VAL);
+    f.b.output(3, v);
+    let p = f.b.finish(None).expect("finish");
+    assert_eq!(p.words(), [(VAL << 16) | 1, 0x0003_803B, 0x12]);
+    assert_eq!(p.outputs(), 0b1000);
+    assert!(!p.writes());
+    assert!(check_program(&p, &f.b.table, false, true).is_ok());
+    assert!(check_program(&p, &f.b.table, false, false).is_ok());
+
+    // Under a condition the outputs come after its tests, and before
+    // the assignments, so the val given is the row's own: the output's
+    // word stands before the column's write.
+    let mut f = Fixture::new();
+    let top = f.compare_int(Cmp::Gt, VAL, 10);
+    let v = f.b.column(VAL);
+    let one = f.b.integer(1);
+    let sum = f.b.add(v, one);
+    let given = f.b.input(2);
+    f.b.assign(VAL, sum);
+    f.b.output(0, v);
+    f.b.output(15, given);
+    let p = f.b.finish(Some(top)).expect("finish");
+    assert_eq!(p.outputs(), 0b1000_0000_0000_0001);
+    assert_eq!(p.inputs(), 0b100);
+    let mut first_output = 0;
+    let mut write = 0;
+    let mut at = 0;
+    for &word in p.words() {
+      if word == 0x0000_803B && first_output == 0 {
+        first_output = at;
+      }
+      if word == ((VAL << 16) | 2) {
+        write = at;
+      }
+      at += 1;
+    }
+    assert!(first_output > 0 && write > first_output, "{:x?}", p.words());
+    let row = [Some(1), Some(11), None, None, None, Some(0), None];
+    let (accepted, writes) = run(p.words(), &row, &[0; 16]).expect("run");
+    assert!(accepted);
+    assert_eq!(writes, [(VAL, Some(12))]);
+    // A program without them has none.
+    let mut f = Fixture::new();
+    let top = f.compare_int(Cmp::Gt, VAL, 10);
+    assert_eq!(f.b.finish(Some(top)).expect("finish").outputs(), 0);
+  }
+
+  #[test]
+  fn an_output_is_one_of_sixteen_and_given_once() {
+    let mut f = Fixture::new();
+    let v = f.b.column(VAL);
+    f.b.output(16, v);
+    let e = f.b.finish(None).expect_err("no such output");
+    assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM);
+
+    let mut f = Fixture::new();
+    let v = f.b.column(VAL);
+    f.b.output(4, v);
+    f.b.output(4, v);
+    let e = f.b.finish(None).expect_err("given twice");
+    assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM);
+
+    let mut f = Fixture::new();
+    f.b.output(4, Value::from_u32(9));
+    let e = f.b.finish(None).expect_err("no such value");
+    assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM);
+  }
+
+  #[test]
   fn a_program_stops_a_scan_on_one_condition_of_its_own() {
     let mut f = Fixture::new();
     let above = f.compare_int(Cmp::Gt, VAL, 100);
@@ -3423,6 +3555,13 @@ mod tests {
         121 => {
           regs[r1] = Some(inputs[field as usize]);
           uns[r1] = false;
+          pc += 1;
+        }
+        // An output takes any value but NULL; the model keeps none.
+        123 => {
+          if regs[r1].is_none() || field >= 16 {
+            return Err("878".to_string());
+          }
           pc += 1;
         }
         _ => return Err(format!("instruction {}", insn)),

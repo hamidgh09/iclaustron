@@ -179,9 +179,17 @@ pub const IC_MAX_MEMORY: u32 = 65_535;
 pub const IC_MAX_MEMORY_COPY: u32 = 32_632;
 /// R1 = the input in the field, a signed integer, never NULL.
 pub const IC_INSN_READ_INPUT: u32 = 121;
+/// The output in the field = R1, signed or unsigned, never NULL:
+/// number 59, another instruction's, plus 64.
+pub const IC_INSN_WRITE_OUTPUT: u32 = 123;
 
 /// The inputs an operation may give its program.
 pub const IC_INTERP_INPUTS: u32 = 16;
+/// The outputs a program may give its operation.
+pub const IC_INTERP_OUTPUTS: u32 = 16;
+/// The column id that reads output 0, among an interpreted operation's
+/// reads once its program has run; output n is read by this plus n.
+pub const IC_OUTPUT_COLUMN_FIRST: u32 = 0xFFB0;
 /// The column id the column header of input 0 names, before the reads
 /// of an interpreted operation; input n names this plus n.
 pub const IC_INPUT_COLUMN_FIRST: u32 = 0xFFA0;
@@ -591,6 +599,16 @@ impl ProgramWriter {
     self.push(word);
   }
 
+  /// Output `output` = R`reg`, which must hold a value.
+  pub fn write_output(&mut self, output: u32, reg: u32) {
+    self.check_reg(reg);
+    if output >= IC_INTERP_OUTPUTS {
+      self.fail(err::IC_ERROR_BAD_PROGRAM);
+    }
+    let word = insn_word(IC_INSN_WRITE_OUTPUT) | r1(reg) | field(output);
+    self.push(word);
+  }
+
   /// R`dest` = R`a` + R`b`.
   pub fn add(&mut self, dest: u32, a: u32, b: u32) {
     self.arith(IC_INSN_ADD, dest, a, b);
@@ -997,6 +1015,46 @@ pub fn inputs_into(
     }
     input += 1;
   }
+}
+
+/// The reads of the outputs whose bits `mask` sets, appended to `out`:
+/// a column header each, the lowest output first. They go among the
+/// reads the data node makes once the program has run. Verify: chapter
+/// 05 §9.5.
+pub fn output_reads_into(mask: u32, out: &mut Vec<u32>) {
+  let mut output: u32 = 0;
+  while output < IC_INTERP_OUTPUTS {
+    if (mask >> output) & 1 != 0 {
+      out.push((IC_OUTPUT_COLUMN_FIRST + output) << 16);
+    }
+    output += 1;
+  }
+}
+
+/// Take the outputs whose bits `mask` sets off the front of a row's
+/// `words`, into `values`: for each its column header, of 8 bytes, and
+/// its value, the low word first. The words after them come back.
+/// `IC_ERROR_INCONSISTENT_DATA` for words that do not begin so.
+pub fn split_outputs<'w>(
+  words: &'w [u32],
+  mask: u32,
+  values: &mut [i64; IC_INTERP_OUTPUTS as usize],
+) -> Result<&'w [u32], IcError> {
+  let mut at: usize = 0;
+  let mut output: u32 = 0;
+  while output < IC_INTERP_OUTPUTS {
+    if (mask >> output) & 1 != 0 {
+      let header = ((IC_OUTPUT_COLUMN_FIRST + output) << 16) | 8;
+      if words.len() < at + 3 || words[at] != header {
+        return Err(IcError::new(err::IC_ERROR_INCONSISTENT_DATA));
+      }
+      let value = u64::from(words[at + 1]) | (u64::from(words[at + 2]) << 32);
+      values[output as usize] = value as i64;
+      at += 3;
+    }
+    output += 1;
+  }
+  Ok(&words[at..])
 }
 
 /// The column section of an interpreted operation, into `out`, cleared
@@ -1508,6 +1566,36 @@ mod tests {
     w.accept();
     let e = w.finish().expect_err("register");
     assert_eq!(e.code, err::IC_ERROR_CONDITION_TOO_COMPLEX);
+  }
+
+  #[test]
+  fn an_output_is_written_from_a_register_and_read_back() {
+    // WRITE_OUTPUT is 59 with bit 15: output 5 = R3.
+    let mut w = ProgramWriter::new();
+    w.write_output(5, 3);
+    w.accept();
+    w.finish().expect("finish");
+    assert_eq!(w.words(), [(5 << 16) | (1 << 15) | (3 << 6) | 59, 0x12]);
+    let mut w = ProgramWriter::new();
+    w.write_output(16, 0);
+    w.accept();
+    assert!(w.finish().is_err());
+
+    // The reads of outputs 0 and 5, and their values off a row's front.
+    let mut reads: Vec<u32> = Vec::new();
+    output_reads_into(0b10_0001, &mut reads);
+    assert_eq!(reads, [0xFFB0_0000, 0xFFB5_0000]);
+    output_reads_into(0, &mut reads);
+    assert_eq!(reads.len(), 2);
+    let row = [0xFFB0_0008, 7, 0, 0xFFB5_0008, 0xFFFF_FFFE, 0xFFFF_FFFF, 99];
+    let mut values = [0i64; IC_INTERP_OUTPUTS as usize];
+    let rest = split_outputs(&row, 0b10_0001, &mut values).expect("split");
+    assert_eq!(rest, [99]);
+    assert_eq!(values[0], 7);
+    assert_eq!(values[5], -2);
+    assert_eq!(split_outputs(&row, 0, &mut values).expect("none"), row);
+    assert!(split_outputs(&row, 0b11, &mut values).is_err());
+    assert!(split_outputs(&row[..5], 0b10_0001, &mut values).is_err());
   }
 
   #[test]

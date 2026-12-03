@@ -2047,6 +2047,62 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
     }
     ic_program_free(accept_last);
     ic_program_free(stop_after);
+
+    // Outputs, for each row of a scan: output 1 = val + 5 for the rows
+    // whose id is 5 or above, by instructions.
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let pass = ic_instructions_label(steps);
+    assert_eq!(ic_instructions_read_column(steps, 0, id), 0);
+    let ret = ic_instructions_jump_if_integer(steps, IC_CMP_GE, 0, 5, pass);
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_refuse(steps), 0);
+    assert_eq!(ic_instructions_place(steps, pass), 0);
+    assert_eq!(ic_instructions_read_column(steps, 1, val), 0);
+    assert_eq!(ic_instructions_add_integer(steps, 2, 1, 5), 0);
+    assert_eq!(ic_instructions_write_output(steps, 1, 2), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut gives: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut gives);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(ic_program_outputs(gives), 0b10);
+    // An output that is none fails the finish.
+    assert_eq!(ic_instructions_write_output(steps, 16, 2), 0);
+    let ret = ic_instructions_finish(steps, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_instructions_free(steps);
+    assert_eq!(ic_apid_conn_set_scan_program(conn, scan, gives), 0);
+    assert_eq!(ic_apid_conn_start_scan(conn, scan, &args), 0);
+    let mut given: i64 = -1;
+    assert!(!ic_apid_scan_output(conn, scan, 1, &mut given));
+    let mut ids: Vec<i64> = Vec::new();
+    loop {
+      let ret = ic_apid_conn_next_row(conn, scan, &mut more);
+      assert_eq!(ret, 0, "next row: {}", message(ret));
+      if !more {
+        break;
+      }
+      let row = ic_apid_scan_row(conn, scan, &mut len);
+      let found: i64 = get(rec, row, len, id).parse().expect("an id");
+      let held: i64 = get(rec, row, len, val).parse().expect("a val");
+      assert!(ic_apid_scan_output(conn, scan, 1, &mut given));
+      assert_eq!(given, held + 5, "id {}", found);
+      assert!(!ic_apid_scan_output(conn, scan, 0, &mut given));
+      assert!(ic_apid_scan_output(conn, scan, 1, std::ptr::null_mut()));
+      ids.push(found);
+    }
+    ids.sort();
+    let mut expect: Vec<i64> = Vec::new();
+    let found = mysql(&format!(
+      "SELECT id FROM {}.capi_prog WHERE id >= 5 ORDER BY id",
+      IC_IT_DB
+    ))
+    .expect("the ids");
+    for text in found.split_whitespace() {
+      expect.push(text.parse().expect("an id"));
+    }
+    assert!(expect.len() >= 5);
+    assert_eq!(ids, expect, "the rows with outputs");
+    ic_program_free(gives);
     assert_eq!(ic_apid_conn_set_scan_program(conn, scan, filter), 0);
     ic_program_free(compared);
 
@@ -2058,9 +2114,13 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
     let one = ic_program_integer(builder, 1);
     let sum = ic_program_add(builder, column, one);
     assert_eq!(ic_program_assign(builder, val, sum), 0);
+    // Output 2 = the val the row had.
+    assert_eq!(ic_program_output(builder, 2, column), 0);
     let mut guard: *mut IcProgram = std::ptr::null_mut();
     assert_eq!(ic_program_builder_finish(builder, below, &mut guard), 0);
     assert!(ic_program_writes(guard));
+    assert_eq!(ic_program_outputs(guard), 0b100);
+    assert_eq!(ic_program_outputs(std::ptr::null()), 0);
     ic_program_builder_free(builder);
     let mut query: IcQueryId = 0;
     assert_eq!(
@@ -2103,6 +2163,15 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
         ic_apid_transaction_error(conn, trans),
       ];
       assert!(seen.contains(&error), "below {}: {:?}", limit, seen);
+      // The update that passed has its output; the one refused none.
+      let mut given: i64 = -1;
+      let has = ic_apid_query_output(conn, query, 2, &mut given);
+      assert_eq!(has, error == 0, "below {}", limit);
+      if has {
+        assert_eq!(given, 30);
+      }
+      assert!(!ic_apid_query_output(conn, query, 3, &mut given));
+      assert!(!ic_apid_query_output(conn, query, 16, &mut given));
       let mut done: IcQueryId = 0;
       while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
       assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);

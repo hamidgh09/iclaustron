@@ -1274,6 +1274,32 @@ between them, without subroutine ids for the caller to keep:
   out of the mask. In C, `ic_program_bit_test(b, test, a, mask)` with
   `IC_BITS_ALL_SET` and the rest.
 
+- **Outputs (phase 11.16, 2026-12-03)**: `output(n, value)` on the
+  builder, 16 of them, each given once; the reference API has the
+  instruction as `write_interpreter_output` and reads the outputs with
+  the pseudo columns `READ_INTERPRETER_OUTPUT_0` to `_15`, which its
+  application names among an operation's extra reads. Ours asks for
+  nothing: a `Program` knows the outputs it writes (`outputs()`, a bit
+  each), and every operation that runs it reads them all back, in
+  front of its row (chapter 05 §9.5). The values are worked out and
+  written where the program would accept, before the assignments, so
+  that a column read for one is the row's own. They come back as
+  `ApidQuery::output(n)`, `KeyOp::output(n)`,
+  `ApidConnection::scan_output(scan, n)` and `ScanReader::output(n)`,
+  an `Option<i64>`: none for an output not written, before a row, and
+  for an operation that failed. An update or a delete with outputs
+  reads them after its program, as reads after are read, so a row
+  comes back for it with or without such a record. A scan's merge
+  keeps each fragment's next row's outputs beside its range number.
+  Since every output of the program is read, each must be written on
+  every way to an `ACCEPT`: the compiler's programs do so, and an
+  `InstructionBuilder`'s must (946 otherwise). In C,
+  `ic_program_output(b, n, value)`, `ic_program_outputs(program)`,
+  `ic_apid_query_output(conn, query, n, &value)`,
+  `ic_apid_scan_output`, `ic_request_output` and
+  `ic_scan_reader_output`, each true with the value or false, and
+  `IC_NDB_ERROR_PROGRAM_OUTPUT` (946).
+
 - **A fragment's last row (phase 11.15, 2026-12-03)**:
   `stop_after(cond)` on the builder, one for a program
   (`IC_ERROR_BAD_PROGRAM` for a second). Where the program would end
@@ -1394,6 +1420,9 @@ seen by the author: its names and its shape are Q22.
   Since phase 11.14, `jump_if_bits(test, column, rec, row, to)`, the
   `BitTest` of the other builder on a BIT column, its mask taken as
   `jump_if_column` takes its value.
+- **Outputs**: `write_output(n, reg)` since phase 11.16, which marks
+  output `n` as one the program writes and so one every operation
+  reads back.
 - **Endings**: `accept()`; `accept_last()` since phase 11.15, the
   row its fragment's last, which makes the program one a continuous
   scan refuses; `refuse()`, whose word is among those
@@ -1441,7 +1470,8 @@ each with `_integer`, `_jump`, `_jump_if`,
 first), `_store_register`, `_copy_to_memory` (`b, at, size, bytes,
 len`), `_zero_memory`, `_load_size`, `_store_size`,
 `_write_column_from_memory`, `_append_column_from_memory`,
-`_write_column_part`, `_accept`, `_accept_last`, `_refuse`,
+`_write_column_part`, `_write_output` (`b, output, reg`), `_accept`,
+`_accept_last`, `_refuse`,
 `_refuse_with`; then `ic_instructions_finish(b, &program)`.
 `IC_PROGRAM_MEMORY` is the memory's size.
 `IC_NDB_ERROR_PROGRAM_NULL_REGISTER` (878),

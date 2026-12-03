@@ -614,6 +614,8 @@ bottom-up, each giving an id, and compiles them into a program:
 - checks, for a key operation: `refuse_unless(cond, code)`, a condition
   the row must meet and the code of your own the operation fails with
   when it does not ("Checks" below);
+- outputs: `output(n, value)`, a number the program gives back to the
+  operation that ran it ("Outputs" below);
 - a place to stop, for a scan: `stop_after(cond)`, the row after which
   a fragment is read no further ("A fragment's last row" below);
 - then `finish(Some(top))`, or `finish(None)` for a program that only
@@ -874,6 +876,53 @@ bits set there are the mask. In SQL the four are `(c & m) = m`,
 - A mask of no bits is a mask: every column has all of its bits, and
   none of them.
 
+**Outputs.** A program can give numbers back: what it worked out on
+the row, at the data node, without the columns it came from being
+read. There are 16 outputs, 0 to 15, each a 64-bit integer.
+`output(n, value)` (`ic_program_output`) gives output `n` a value once
+the program's condition has passed.
+
+```rust
+// Where val > 50: output 0 = val * 3, and val = val + 1.
+let v = b.column(val);
+let fifty = b.integer(50);
+let top = b.compare(Cmp::Gt, v, fifty);
+let three = b.integer(3);
+let thrice = b.multiply(v, three);
+b.output(0, thrice);
+let one = b.integer(1);
+let more = b.add(v, one);
+b.assign(val, more);
+let program = b.finish(Some(top))?;
+```
+
+What ran the program has them afterwards:
+
+| Ran by | Read with | In C |
+|---|---|---|
+| a query, by key | `query.output(n)` once it has completed | `ic_apid_query_output` |
+| a scan on a connection | `conn.scan_output(scan, n)`, for the row last read | `ic_apid_scan_output` |
+| a `KeyOp` of a request | `op.output(n)` after the run | `ic_request_output` |
+| a `ScanReader` | `reader.output(n)`, for the row last read | `ic_scan_reader_output` |
+
+Each gives `None` (false in C) for an output the program does not
+write, before there is a row, and for an operation that failed or
+whose row the program refused. A read, an update, a delete and a scan
+all take a program with outputs; nothing is set on the operation to
+ask for them.
+
+- The outputs are worked out before the assignments, so a column read
+  for one is as the row had it. What an update left is read with reads
+  after, as before.
+- A value that is NULL is no output: the program fails (878). Test it
+  with `is_null` in the condition, or give the output from a column
+  that is never NULL.
+- An output is given once in a program, and its number is 0 to 15
+  (`IC_ERROR_BAD_PROGRAM` at the finish).
+- `Program::outputs()` (`ic_program_outputs`) says which a program
+  writes, a bit each.
+- Each output costs three words in the reply, for each row.
+
 **A fragment's last row.** A scan that has found what it looks for
 need not read the rest: `stop_after(cond)` (`ic_program_stop_after`)
 names the row to stop after. The first row of a fragment that passes
@@ -1000,6 +1049,11 @@ same way, with the same inputs.
   is; and `jump_if_integer(cmp, reg, k, label)`, a register compared
   with an integer of 0 to 63 in one instruction, where `jump_if` needs
   the integer in a register of its own;
+- outputs: `write_output(n, reg)`, output `n` = the register, as
+  "Outputs" has them and read back the same ways. The operation reads
+  back every output the program has an instruction for, so write each
+  on every way through the program that accepts: one left unwritten
+  fails the operation (946). A NULL register fails the program (878);
 - memory: "Memory" below;
 - endings: `accept()`; `accept_last()`, the row passed as its
   fragment's last, as "A fragment's last row" has it, and as `accept()`

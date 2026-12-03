@@ -2687,6 +2687,39 @@ word; no builder offered it.
 - Not in it: stopping the whole scan at one row, which the data node
   does not do; the application counts the rows and closes the scan.
 
+### 11.16 Outputs (2026-12-03)
+
+The reference's `write_interpreter_output` and its pseudo columns for
+reading the outputs: a program gives up to 16 numbers back to the
+operation that ran it, a key operation or each row of a scan.
+
+- `ProgramWriter`: `write_output` (123), `output_reads_into`,
+  `split_outputs`.
+- `ProgramBuilder`: `output(n, value)`, worked out before the
+  assignments. `InstructionBuilder`: `write_output(n, reg)`.
+  `Program::outputs()`.
+- An operation with such a program reads every output it writes, in
+  front of its row: a read and a scan among their reads, an update and
+  a delete after the program. `ApidQuery::output`, `KeyOp::output`,
+  `ApidConnection::scan_output`, `ScanReader::output`.
+- C: `ic_program_output`, `ic_instructions_write_output`,
+  `ic_program_outputs`, `ic_apid_query_output`, `ic_apid_scan_output`,
+  `ic_request_output`, `ic_scan_reader_output`,
+  `IC_NDB_ERROR_PROGRAM_OUTPUT`.
+- Tests. Unit: the word, the reads and the split; both builders'
+  words, the outputs before the assignments, what the finish refuses.
+  Integration, `out_`: a key read by both builders, with an input and
+  a negative value; a row the program refuses; an update with and
+  without reads after; a delete; 946 and 878; a table scan in small
+  batches, an ordered index scan, ranges with their numbers, a scan
+  ended by 946; a reader unordered, ordered and continuous; key
+  operations of a request. The C API's program test reads outputs of
+  an update and of a scan through the header.
+- Not in it: choosing which outputs an operation reads, which the
+  reference's application does by naming the pseudo columns; ours
+  reads all the program writes. Outputs on an operation through a
+  unique index or a takeover, which run no program.
+
 ## Phase 12 — BLOB, TEXT and JSON (about 7 weeks)
 
 Planned with the author on 2026-11-11, from the author's model of how

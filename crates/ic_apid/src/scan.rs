@@ -100,6 +100,7 @@ use crate::node_connect::SignalView;
 use crate::program;
 use crate::program::Program;
 use crate::program::IC_PROGRAM_INPUTS;
+use crate::program::IC_PROGRAM_OUTPUTS;
 use crate::query::AbortOption;
 use crate::query::QueryCallback;
 use crate::query::QueryId;
@@ -386,7 +387,12 @@ pub(crate) struct Receiver {
   head_row: Vec<u8>,
   head_key: Vec<u8>,
   head_range: u32,
+  /// The outputs the program gave for that row.
+  head_outputs: Outputs,
 }
+
+/// What a program gave for a row, an output a place.
+pub(crate) type Outputs = [i64; IC_PROGRAM_OUTPUTS as usize];
 
 /// No row of the receiver's batch is unpacked for the merge.
 const IC_NO_HEAD: u32 = u32::MAX;
@@ -498,6 +504,10 @@ pub struct Scan {
   /// The program that filters the rows, if any, and its inputs.
   program: Option<Arc<Program>>,
   inputs: [i64; IC_PROGRAM_INPUTS as usize],
+  /// The outputs the run's program writes, a bit each, which each row
+  /// of the run begins with, and those of the row last read.
+  outputs_mask: u32,
+  outputs: Outputs,
 }
 
 impl std::fmt::Debug for Scan {
@@ -563,6 +573,8 @@ impl Scan {
       range_no: 0,
       program: None,
       inputs: [0; IC_PROGRAM_INPUTS as usize],
+      outputs_mask: 0,
+      outputs: [0; IC_PROGRAM_OUTPUTS as usize],
     })
   }
 
@@ -591,6 +603,19 @@ impl Scan {
   }
 
   /// The number of every row of a run with one range.
+  /// Output `output`, 0 to 15, as the program gave it for the row last
+  /// read; none for one the program of the run does not write, and
+  /// before a row is read.
+  pub fn output(&self, output: u32) -> Option<i64> {
+    if output >= IC_PROGRAM_OUTPUTS
+      || (self.outputs_mask >> output) & 1 == 0
+      || self.rows_read == 0
+    {
+      return None;
+    }
+    Some(self.outputs[output as usize])
+  }
+
   fn single_range_no(&self) -> u32 {
     match &self.index {
       Some(index) => index.run.first_no,
@@ -885,13 +910,32 @@ pub(crate) fn split_range_no(
   Ok((words[1], &words[2..]))
 }
 
+/// A row's words with what comes before its columns taken off the
+/// front: the outputs of the run's program, those whose bits `mask`
+/// sets, into `outputs`, and then its range number as
+/// [`split_range_no`] takes it.
+pub(crate) fn split_front<'w>(
+  words: &'w [u32],
+  mask: u32,
+  outputs: &mut Outputs,
+  reads: bool,
+  single_no: u32,
+) -> Result<(u32, &'w [u32]), IcError> {
+  let mut words = words;
+  if mask != 0 {
+    words = program::split_outputs(words, mask, outputs)?;
+  }
+  split_range_no(words, reads, single_no)
+}
+
 /// Unpack the receiver's next row into its head for the merge, with its
-/// order key and range number, unless it is there already.
+/// order key, range number and outputs, unless it is there already.
 fn fill_head(
   rec: &Record,
   order: &IndexOrder,
   reads_range_no: bool,
   single_no: u32,
+  mask: u32,
   receiver: &mut Receiver,
 ) -> Result<(), IcError> {
   let at = receiver.next_row;
@@ -903,8 +947,13 @@ fn fill_head(
     receiver.head_row.resize(size, 0);
   }
   let (start, end) = receiver.row_span(at as usize);
-  let (range_no, words) =
-    split_range_no(&receiver.rows[start..end], reads_range_no, single_no)?;
+  let (range_no, words) = split_front(
+    &receiver.rows[start..end],
+    mask,
+    &mut receiver.head_outputs,
+    reads_range_no,
+    single_no,
+  )?;
   row_codec::unpack_row(rec, words, &mut receiver.head_row)?;
   order.key_into(rec, &receiver.head_row, &mut receiver.head_key)?;
   receiver.head_range = range_no;
@@ -1050,6 +1099,16 @@ impl ApidConnection {
     match self.scans.get(id.0) {
       Some(scan) => scan.range_no,
       None => 0,
+    }
+  }
+
+  /// Output `output`, 0 to 15, as the scan's program gave it for the
+  /// row last read; none for an output the program of the run does not
+  /// write, before a row is read, and if the id names no scan.
+  pub fn scan_output(&self, id: ScanId, output: u32) -> Option<i64> {
+    match self.scans.get(id.0) {
+      Some(scan) => scan.output(output),
+      None => None,
     }
   }
 
@@ -1271,6 +1330,10 @@ impl ApidConnection {
         index.take_ranges();
         scan.reads_range_no = index.run.count > 1;
       }
+      scan.outputs_mask = match &scan.program {
+        Some(program) => program.outputs(),
+        None => 0,
+      };
       scan.batch_rows = batch_rows;
       scan.batch_bytes = batch_bytes;
       scan.record = None;
@@ -1517,8 +1580,10 @@ impl ApidConnection {
     let (start, end) = receiver.row_span(at);
     receiver.next_row += 1;
     let receiver_id = receiver.id;
-    let (range_no, words) = split_range_no(
+    let (range_no, words) = split_front(
       &receiver.rows[start..end],
+      scan.outputs_mask,
+      &mut scan.outputs,
       scan.reads_range_no,
       single_no,
     )?;
@@ -1958,7 +2023,14 @@ impl ApidConnection {
       if !receiver.has_row() {
         return Ok(None);
       }
-      fill_head(&scan.rec, order, scan.reads_range_no, single_no, receiver)?;
+      fill_head(
+        &scan.rec,
+        order,
+        scan.reads_range_no,
+        single_no,
+        scan.outputs_mask,
+        receiver,
+      )?;
       let before = match first {
         Some(best) => comes_before(
           &scan.receivers[place],
@@ -1999,6 +2071,7 @@ impl ApidConnection {
     }
     receiver.next_row += 1;
     scan.range_no = receiver.head_range;
+    scan.outputs = receiver.head_outputs;
     scan.rows_read += 1;
     scan.last_read = Some((place, receiver.id));
     Ok(())

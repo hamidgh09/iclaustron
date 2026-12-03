@@ -557,6 +557,12 @@
 #define IC_NDB_ERROR_PROGRAM_NULL_REGISTER 878
 
 /*
+ An operation read an output its program had not written on the way
+ it took through it (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_OUTPUT 946
+
+/*
  A program ran too long on a row, as a loop that does not end does,
  and the data node ended it (an NDB error).
  */
@@ -2808,6 +2814,22 @@ int32_t ic_apid_conn_add_scan_range(IC_APID_CONNECTION *conn,
 uint32_t ic_apid_scan_range_no(IC_APID_CONNECTION *conn, IC_SCAN_ID scan);
 
 /*
+ Output `output`, 0 to 15, as the scan's program gave it for the row
+ last read, into `value`. False, with `value` untouched, for an
+ output the program of the run does not write, before a row is read,
+ and for an id that names no scan.
+
+ # Safety
+
+ `conn` is a connection handle not yet freed; a non-null `value`
+ points to a writable `int64_t`.
+ */
+bool ic_apid_scan_output(IC_APID_CONNECTION *conn,
+                         IC_SCAN_ID scan,
+                         uint32_t output,
+                         int64_t *value);
+
+/*
  Free a scan that is not running.
 
  Errors: `IC_ERROR_SCAN_ACTIVE` while it runs; `IC_ERROR_NO_SUCH_FIELD`
@@ -3832,6 +3854,21 @@ int32_t ic_scan_reader_add_range(IC_SCAN_READER *reader,
 uint32_t ic_scan_reader_range_no(const IC_SCAN_READER *reader);
 
 /*
+ Output `output`, 0 to 15, as the reader's shape's program gave it
+ for the row last read, into `value`. False, with `value` untouched,
+ for an output the program does not write, before a row of the run
+ is read, and for a null reader.
+
+ # Safety
+
+ A non-null `reader` is a reader handle not yet freed; a non-null
+ `value` points to a writable `int64_t`.
+ */
+bool ic_scan_reader_output(const IC_SCAN_READER *reader,
+                           uint32_t output,
+                           int64_t *value);
+
+/*
  Rows read in the reader's run so far; 0 for a null reader.
 
  # Safety
@@ -4205,6 +4242,23 @@ int32_t ic_program_assign(IC_PROGRAM_BUILDER *builder,
                           IC_PROGRAM_VALUE value);
 
 /*
+ Output `output`, 0 to 15, = `value`, once the program's condition
+ has passed and before its assignments, so that a column read for it
+ is as the row had it. The operation reads it back
+ (`ic_apid_query_output`, `ic_apid_scan_output`). The value must not
+ be NULL: a NULL fails the program
+ (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`). An output is given once;
+ what is wrong comes back from the finish (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+int32_t ic_program_output(IC_PROGRAM_BUILDER *builder,
+                          uint32_t output,
+                          IC_PROGRAM_VALUE value);
+
+/*
  As `ic_program_assign`, only when `cond` is true.
 
  # Safety
@@ -4410,6 +4464,22 @@ int32_t ic_instructions_set_integer(IC_INSTRUCTION_BUILDER *builder,
 int32_t ic_instructions_read_input(IC_INSTRUCTION_BUILDER *builder,
                                    uint32_t reg,
                                    uint32_t input);
+
+/*
+ Output `output`, 0 to 15, = R`reg`, which must hold a value: a NULL
+ fails the program (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`). The
+ operation reads back every output the program has an instruction
+ for (`ic_apid_query_output`, `ic_apid_scan_output`), so each must be
+ written on every way through it that accepts: one left unwritten
+ fails the operation (`IC_NDB_ERROR_PROGRAM_OUTPUT`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_write_output(IC_INSTRUCTION_BUILDER *builder,
+                                     uint32_t output,
+                                     uint32_t reg);
 
 /*
  R`dest` = R`a` + R`b`; NULL if either is.
@@ -5159,6 +5229,16 @@ void ic_program_free(IC_PROGRAM *program);
 bool ic_program_writes(const IC_PROGRAM *program);
 
 /*
+ The outputs the program writes, a bit each, output 0 the lowest; 0
+ for a null program. An operation reads these back.
+
+ # Safety
+
+ A non-null `program` is a program handle not yet freed.
+ */
+uint32_t ic_program_outputs(const IC_PROGRAM *program);
+
+/*
  True if the program ends a fragment at a row (`ic_program_stop_after`,
  `ic_instructions_accept_last`), which a continuous scan does not
  take; false for a null program.
@@ -5219,6 +5299,23 @@ int32_t ic_apid_query_set_input(IC_APID_CONNECTION *conn,
                                 IC_QUERY_ID query,
                                 uint32_t input,
                                 int64_t value);
+
+/*
+ Output `output`, 0 to 15, as the query's program gave it when the
+ operation last ran, into `value`. False, with `value` untouched,
+ before the operation has completed, for one that failed or whose
+ program did not accept, for an output the program does not write,
+ and for an id that names no query.
+
+ # Safety
+
+ `conn` is a connection handle not yet freed; a non-null `value`
+ points to a writable `int64_t`.
+ */
+bool ic_apid_query_output(IC_APID_CONNECTION *conn,
+                          IC_QUERY_ID query,
+                          uint32_t output,
+                          int64_t *value);
 
 /*
  For an update, read the columns of `rec` after its program, into the
@@ -5373,6 +5470,22 @@ int32_t ic_request_set_input(IC_REQUEST *request,
 const uint8_t *ic_request_after_row(const IC_REQUEST *request,
                                     uint32_t op,
                                     size_t *len);
+
+/*
+ Output `output`, 0 to 15, as operation `op`'s program gave it in
+ the last run, into `value`. False, with `value` untouched, before a
+ run, for an operation that failed, for an output the program does
+ not write, and for an `op` the request does not have.
+
+ # Safety
+
+ As `ic_request_key_row`; a non-null `value` points to a writable
+ `int64_t`.
+ */
+bool ic_request_output(const IC_REQUEST *request,
+                       uint32_t op,
+                       uint32_t output,
+                       int64_t *value);
 
 /*
  Set input `input`, 0 to 15, of the reader's shape's program to

@@ -272,6 +272,9 @@ pub const IC_NDB_ERROR_OWN_FIRST: i32 = 6001;
 pub const IC_NDB_ERROR_OWN_LAST: i32 = 6999;
 /// A program compared a register that was NULL (an NDB error).
 pub const IC_NDB_ERROR_PROGRAM_NULL_REGISTER: i32 = 878;
+/// An operation read an output its program had not written on the way
+/// it took through it (an NDB error).
+pub const IC_NDB_ERROR_PROGRAM_OUTPUT: i32 = 946;
 /// A program ran too long on a row, as a loop that does not end does,
 /// and the data node ended it (an NDB error).
 pub const IC_NDB_ERROR_PROGRAM_TOO_LONG: i32 = 886;
@@ -4318,6 +4321,48 @@ pub unsafe extern "C" fn ic_apid_scan_range_no(
   found.unwrap_or(0)
 }
 
+/// Give C an output: true with the value in `value`, or false, `value`
+/// untouched, where there is none.
+///
+/// # Safety
+///
+/// A non-null `value` points to a writable `int64_t`.
+unsafe fn give_output(found: Option<i64>, value: *mut i64) -> bool {
+  match found {
+    Some(output) => {
+      if !value.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { value.write(output) };
+      }
+      true
+    }
+    None => false,
+  }
+}
+
+/// Output `output`, 0 to 15, as the scan's program gave it for the row
+/// last read, into `value`. False, with `value` untouched, for an
+/// output the program of the run does not write, before a row is read,
+/// and for an id that names no scan.
+///
+/// # Safety
+///
+/// `conn` is a connection handle not yet freed; a non-null `value`
+/// points to a writable `int64_t`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_apid_scan_output(
+  conn: *mut IcApidConnection,
+  scan: IcScanId,
+  output: u32,
+  value: *mut i64,
+) -> bool {
+  // SAFETY: the caller's promise.
+  let found =
+    unsafe { on_conn(conn, |c| c.scan_output(ScanId::from_u64(scan), output)) };
+  // SAFETY: the caller's promise.
+  unsafe { give_output(found.unwrap_or(None), value) }
+}
+
 /// Free a scan that is not running.
 ///
 /// Errors: `IC_ERROR_SCAN_ACTIVE` while it runs; `IC_ERROR_NO_SUCH_FIELD`
@@ -6574,6 +6619,30 @@ pub unsafe extern "C" fn ic_scan_reader_range_no(
   }
 }
 
+/// Output `output`, 0 to 15, as the reader's shape's program gave it
+/// for the row last read, into `value`. False, with `value` untouched,
+/// for an output the program does not write, before a row of the run
+/// is read, and for a null reader.
+///
+/// # Safety
+///
+/// A non-null `reader` is a reader handle not yet freed; a non-null
+/// `value` points to a writable `int64_t`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_scan_reader_output(
+  reader: *const IcScanReader,
+  output: u32,
+  value: *mut i64,
+) -> bool {
+  // SAFETY: the caller's promise.
+  let found = match unsafe { (reader as *const ScanReader).as_ref() } {
+    Some(r) => r.output(output),
+    None => None,
+  };
+  // SAFETY: the caller's promise.
+  unsafe { give_output(found, value) }
+}
+
 /// Rows read in the reader's run so far; 0 for a null reader.
 ///
 /// # Safety
@@ -7243,6 +7312,34 @@ pub unsafe extern "C" fn ic_program_assign(
   })
 }
 
+/// Output `output`, 0 to 15, = `value`, once the program's condition
+/// has passed and before its assignments, so that a column read for it
+/// is as the row had it. The operation reads it back
+/// (`ic_apid_query_output`, `ic_apid_scan_output`). The value must not
+/// be NULL: a NULL fails the program
+/// (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`). An output is given once;
+/// what is wrong comes back from the finish (`IC_ERROR_BAD_PROGRAM`).
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_output(
+  builder: *mut IcProgramBuilder,
+  output: u32,
+  value: IcProgramValue,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let b = match unsafe { builder_of(builder) } {
+    Some(b) => b,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  guarded(|| {
+    b.output(output, Value::from_u32(value));
+    0
+  })
+}
+
 /// As `ic_program_assign`, only when `cond` is true.
 ///
 /// # Safety
@@ -7615,6 +7712,26 @@ pub unsafe extern "C" fn ic_instructions_read_input(
 ) -> i32 {
   // SAFETY: the caller's promise.
   unsafe { on_instructions(builder, |b| b.read_input(reg, input)) }
+}
+
+/// Output `output`, 0 to 15, = R`reg`, which must hold a value: a NULL
+/// fails the program (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`). The
+/// operation reads back every output the program has an instruction
+/// for (`ic_apid_query_output`, `ic_apid_scan_output`), so each must be
+/// written on every way through it that accepts: one left unwritten
+/// fails the operation (`IC_NDB_ERROR_PROGRAM_OUTPUT`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_write_output(
+  builder: *mut IcInstructionBuilder,
+  output: u32,
+  reg: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.write_output(output, reg)) }
 }
 
 /// R`dest` = R`a` + R`b`; NULL if either is.
@@ -8723,6 +8840,21 @@ pub unsafe extern "C" fn ic_program_writes(program: *const IcProgram) -> bool {
   }
 }
 
+/// The outputs the program writes, a bit each, output 0 the lowest; 0
+/// for a null program. An operation reads these back.
+///
+/// # Safety
+///
+/// A non-null `program` is a program handle not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_outputs(program: *const IcProgram) -> u32 {
+  // SAFETY: the caller's promise.
+  match unsafe { program_of(program) } {
+    Some(p) => p.outputs(),
+    None => 0,
+  }
+}
+
 /// True if the program ends a fragment at a row (`ic_program_stop_after`,
 /// `ic_instructions_accept_last`), which a continuous scan does not
 /// take; false for a null program.
@@ -8813,6 +8945,34 @@ pub unsafe extern "C" fn ic_apid_query_set_input(
       None => Err(IcError::new(err::IC_ERROR_NO_SUCH_FIELD)),
     })
   }
+}
+
+/// Output `output`, 0 to 15, as the query's program gave it when the
+/// operation last ran, into `value`. False, with `value` untouched,
+/// before the operation has completed, for one that failed or whose
+/// program did not accept, for an output the program does not write,
+/// and for an id that names no query.
+///
+/// # Safety
+///
+/// `conn` is a connection handle not yet freed; a non-null `value`
+/// points to a writable `int64_t`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_apid_query_output(
+  conn: *mut IcApidConnection,
+  query: IcQueryId,
+  output: u32,
+  value: *mut i64,
+) -> bool {
+  // SAFETY: the caller's promise.
+  let found = unsafe {
+    on_conn(conn, |c| match c.query(QueryId::from_u64(query)) {
+      Some(q) => q.output(output),
+      None => None,
+    })
+  };
+  // SAFETY: the caller's promise.
+  unsafe { give_output(found.unwrap_or(None), value) }
 }
 
 /// For an update, read the columns of `rec` after its program, into the
@@ -9099,6 +9259,31 @@ pub unsafe extern "C" fn ic_request_after_row(
     unsafe { len.write(row_len) };
   }
   row
+}
+
+/// Output `output`, 0 to 15, as operation `op`'s program gave it in
+/// the last run, into `value`. False, with `value` untouched, before a
+/// run, for an operation that failed, for an output the program does
+/// not write, and for an `op` the request does not have.
+///
+/// # Safety
+///
+/// As `ic_request_key_row`; a non-null `value` points to a writable
+/// `int64_t`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_request_output(
+  request: *const IcRequest,
+  op: u32,
+  output: u32,
+  value: *mut i64,
+) -> bool {
+  // SAFETY: the caller's promise.
+  let found = match unsafe { op_ref(request, op) } {
+    Some(found) => found.output(output),
+    None => None,
+  };
+  // SAFETY: the caller's promise.
+  unsafe { give_output(found, value) }
 }
 
 /// Set input `input`, 0 to 15, of the reader's shape's program to

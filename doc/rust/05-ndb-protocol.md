@@ -2501,6 +2501,7 @@ Memory and small integers (phases 11.10 to 11.12):
 | 113–116 | `LOAD_8_AT` … `LOAD_64_AT` | R2 = memory at R1 |
 | 117–120 | `STORE_8_AT` … `STORE_64_AT` | memory at R2 = R1 |
 | 122 | `WRITE_COLUMN_PART` | R2 bytes of memory at R1 into the column in the field, from its byte R3 on |
+| 123 | `WRITE_OUTPUT` | the output in the field, one of 16, = R1 (§9.5) |
 | 124 | `STORE_SIZE` | the two bytes of memory at R1 = R2, a length |
 | 125 | `ZERO_MEMORY` | R2 bytes of memory at R1 = 0 |
 
@@ -2510,7 +2511,6 @@ Described, for later:
 |---|---|---|
 | 30, 31, 35 | `MULTIPLY`, `DIVIDE`, `REMAINDER` | R3 = R1 with R2 |
 | 45 | `SET_DOUBLE` | R1 = the double in the next two words |
-| 123 | `WRITE_OUTPUT` | the output in the field, one of 16, = R1 |
 
 Not described, for now or for pushed joins: 37, 38–44, 46,
 61, 63, 65–70, 73–75, 82, 83 and 101. Unused: 0, 84–86,
@@ -2776,6 +2776,27 @@ Seen: comparisons 1, 2, 4 and 5 with rules 0 and 2 (§9.6).
   whose sizes do not add up or one not of 8 bytes (937), more than 16
   (938), a header naming no input (939), and `READ_INPUT` of 16 or more
   (846). As read in the code; not yet seen on the wire.
+- **Outputs** (2026-12-03, phase 11.16): a program gives values back
+  through 16 outputs, each 8 bytes. `WRITE_OUTPUT` (123) puts R1 in
+  the output the field names; R1 NULL fails the program (878), and an
+  output of 16 or more is 846. The operation reads an output as a
+  column: a column header naming 0xFFB0 plus its number, among the
+  reads the data node makes once the program has run. Those are the
+  first part for a read and a scan, whose reads are made after the
+  program, and the fourth part for an update and a delete, whose first
+  part is read before it. The value comes back as a column of 8
+  bytes: the header, then the low word and the high. Ours puts the
+  reads of a program's outputs in front of the operation's own reads,
+  the lowest output first, so they are the first words of each row.
+  An output is not cleared between operations: the data node keeps a
+  bit for each one the program wrote on this row, and refuses the read
+  of one it did not (946), as `handleWriteInterpreterOutput` in
+  `DbtupExecQuery.cpp` and the pseudo column's read in
+  `DbtupRoutines.cpp` have it. Seen on a 26.10 cluster: a key read,
+  update and delete and a scan of a table and of an ordered index,
+  each row with its own values; 946 for an output not written on the
+  way taken, which fails a key operation and ends a scan; 878 for a
+  NULL.
 
 ### 9.6 Seen on the wire (`scans2.pcap`, read again 2026-10-19)
 

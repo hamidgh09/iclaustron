@@ -147,6 +147,8 @@ pub struct InstructionBuilder {
   own_codes: bool,
   /// It ends a fragment at a row.
   stops: bool,
+  /// The outputs it writes, a bit each.
+  outputs: u32,
   uses_disk: bool,
   /// The last instruction ends the program or jumps away.
   ended: bool,
@@ -169,6 +171,7 @@ impl InstructionBuilder {
       writes: false,
       own_codes: false,
       stops: false,
+      outputs: 0,
       uses_disk: false,
       ended: false,
       error: None,
@@ -264,6 +267,24 @@ impl InstructionBuilder {
     }
     self.w.read_input(reg, input);
     self.inputs |= 1 << input;
+    self.ended = false;
+  }
+
+  /// Output `output`, 0 to 15, = R`reg`, which must hold a value: a
+  /// NULL fails the program (878). The operation reads back every
+  /// output the program has an instruction for, so each must be written
+  /// on every way through it that accepts: one left unwritten fails the
+  /// operation (946).
+  pub fn write_output(&mut self, output: u32, reg: u32) {
+    if !self.check_reg(reg) {
+      return;
+    }
+    if output >= program::IC_PROGRAM_OUTPUTS {
+      self.fail(err::IC_ERROR_BAD_PROGRAM);
+      return;
+    }
+    self.w.write_output(output, reg);
+    self.outputs |= 1 << output;
     self.ended = false;
   }
 
@@ -789,6 +810,7 @@ impl InstructionBuilder {
       writes: self.writes,
       own_codes: self.own_codes,
       stops: self.stops,
+      outputs: self.outputs,
       uses_disk: self.uses_disk,
     })))
   }
@@ -1389,6 +1411,54 @@ mod tests {
     let row = [Some(1), val, None, None, None, Some(0), w];
     let (code, _) = run_model_code(p.words(), &row, &[0; 16]).expect("run");
     code.is_none()
+  }
+
+  #[test]
+  fn a_register_is_written_to_an_output() {
+    let t = test_table();
+    // Output 5 = val, output 0 = 9.
+    let mut b = InstructionBuilder::new(&t);
+    b.read_column(2, VAL);
+    b.set_integer(3, 9);
+    b.write_output(5, 2);
+    b.write_output(0, 3);
+    b.accept();
+    let p = b.finish().expect("finish");
+    let n = p.words().len();
+    assert_eq!(
+      p.words()[n - 3..],
+      [
+        (5 << 16) | 0x8000 | (2 << 6) | 59,
+        0x8000 | (3 << 6) | 59,
+        0x12
+      ]
+    );
+    assert_eq!(p.outputs(), 0b10_0001);
+    assert!(!p.writes());
+    assert!(accepts(&p, Some(4), None));
+    assert!(check_program(&p, &t, false, true).is_ok());
+    assert!(check_program(&p, &t, false, false).is_ok());
+
+    // An output or a register that is none fails the finish, and an
+    // output does not end a program.
+    let mut b = InstructionBuilder::new(&t);
+    b.write_output(16, 0);
+    b.accept();
+    assert_eq!(
+      b.finish().expect_err("no such output").code,
+      err::IC_ERROR_BAD_PROGRAM
+    );
+    let mut b = InstructionBuilder::new(&t);
+    b.write_output(0, 8);
+    b.accept();
+    assert!(b.finish().is_err());
+    let mut b = InstructionBuilder::new(&t);
+    b.set_integer(0, 1);
+    b.write_output(0, 0);
+    assert!(b.finish().is_err());
+    let mut b = InstructionBuilder::new(&t);
+    b.accept();
+    assert_eq!(b.finish().expect("finish").outputs(), 0);
   }
 
   #[test]

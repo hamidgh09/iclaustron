@@ -96,6 +96,7 @@ use crate::index_scan::RangeSet;
 use crate::program;
 use crate::program::Program;
 use crate::program::IC_PROGRAM_INPUTS;
+use crate::program::IC_PROGRAM_OUTPUTS;
 use crate::query;
 use crate::query::AbortOption;
 use crate::query::BatchHint;
@@ -326,6 +327,10 @@ pub struct KeyOp {
   /// Its program's inputs, and what an update read after the program.
   inputs: [i64; IC_PROGRAM_INPUTS as usize],
   after_row: Vec<u8>,
+  /// What its program gave when it last ran, and which outputs, a bit
+  /// each.
+  outputs: [i64; IC_PROGRAM_OUTPUTS as usize],
+  outputs_read: u32,
   error: Option<IcError>,
   error_data: u32,
   result_len: u32,
@@ -363,6 +368,8 @@ impl KeyOp {
         Some(rec) => vec![0; rec.row_size() as usize],
         None => Vec::new(),
       },
+      outputs: [0; IC_PROGRAM_OUTPUTS as usize],
+      outputs_read: 0,
       error: None,
       error_data: 0,
       result_len: 0,
@@ -449,6 +456,16 @@ impl KeyOp {
   /// [`after_record`](OpShape::after_record); empty without one.
   pub fn after_row(&self) -> &[u8] {
     &self.after_row
+  }
+
+  /// Output `output`, 0 to 15, as the shape's program gave it when the
+  /// operation last ran: none before it has, for one that failed, and
+  /// for an output the program does not write.
+  pub fn output(&self, output: u32) -> Option<i64> {
+    if output >= IC_PROGRAM_OUTPUTS || (self.outputs_read >> output) & 1 == 0 {
+      return None;
+    }
+    Some(self.outputs[output as usize])
   }
 
   /// Why it failed, if it did: 626 for a row that is not there, 630 for
@@ -2389,6 +2406,14 @@ impl Runner {
           op.error_data = error_data;
           op.result_len = result_len;
           values_back(&mut self.conn, op, qid);
+          op.outputs_read = 0;
+          if error.is_none() {
+            if let Some(query) = self.conn.query(qid) {
+              let (mask, outputs) = query.outputs_read();
+              op.outputs_read = mask;
+              op.outputs = *outputs;
+            }
+          }
           if op.is_read() && error.is_none() {
             // The row is copied out, so that the query is free at once.
             if let Some(query) = self.conn.query(qid) {

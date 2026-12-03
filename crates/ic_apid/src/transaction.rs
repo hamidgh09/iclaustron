@@ -1099,7 +1099,7 @@ impl ApidConnection {
     // A program, or reads after one, makes the operation interpreted:
     // a read, an update or a delete by primary key, assigning and
     // reading after only on an update.
-    let reads_after = query.after_record().is_some();
+    let mut reads_after = query.after_record().is_some();
     if query.program().is_some() || reads_after {
       let operation = flags.operation;
       let update = operation == key_ops::IC_OP_UPDATE;
@@ -1116,6 +1116,13 @@ impl ApidConnection {
         return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
       }
       flags.interpreted = true;
+      // An update or a delete whose program has outputs reads them
+      // after it, so a row comes back as for reads after.
+      if let Some(program) = query.program() {
+        if program.outputs() != 0 && !is_read {
+          reads_after = true;
+        }
+      }
     }
     if let Some(index) = query.index() {
       through_index_allows(index, &flags, query.attr_record())?;
@@ -2696,6 +2703,11 @@ fn build_interpreted_section(
     program.inputs_into(query.inputs(), section.out());
   }
   if is_read {
+    // A read's columns are read once the program has run, so its
+    // outputs are read here, in front of them.
+    if let Some(program) = program {
+      program.output_reads_into(section.out());
+    }
     row_codec::read_attr_info_append(query.attr_record(), section.out());
   }
   section.end_part();
@@ -2718,6 +2730,12 @@ fn build_interpreted_section(
     )?;
   }
   section.end_part();
+  if !is_read {
+    // An update's and a delete's outputs, in front of the reads after.
+    if let Some(program) = program {
+      program.output_reads_into(section.out());
+    }
+  }
   if let Some(after) = query.after_record() {
     row_codec::read_attr_info_append(after, section.out());
   }
