@@ -2448,7 +2448,7 @@ author (Q22).
   registers in one program. The C API's program test builds both kinds
   through the header.
 - Not in it: multiply, divide and remainder, which are as near and
-  not asked for; an example.
+  not asked for (11.8 has them); an example.
 - After a review the same day:
   - a shift is worked out also where its answer is known without it
     (`is_not_null` of a value never NULL, a comparison with a NULL
@@ -2467,6 +2467,82 @@ author (Q22).
   - chapter 08's `cargo test` line for the integration tests has
     `--test-threads=1`, as the xtask runs them: tests share their
     tables.
+
+### 11.8 Products, divisions and what is over (2026-12-01)
+
+What 11.7 left as near and not asked for; asked for since. Not yet
+seen by the author (Q22).
+
+- `ProgramWriter` writes `MULTIPLY`, `DIVIDE` and `REMAINDER`, and the
+  three that take the field (`MathOp`, `math`, `math_imm`; chapter 05
+  §9.2). A divisor of 0 in the field fails the finish.
+- `ProgramBuilder`: the values `multiply`, `divide` and `remainder`,
+  compiled as the bitwise ones are; an integer that fits the field
+  stands in the instruction, on either side of a product, and a
+  division by an integer of 0 fails the finish.
+- `InstructionBuilder`: the same on registers, each with an `_integer`
+  form.
+- C: `ic_program_multiply`, `_divide`, `_remainder`;
+  `ic_instructions_multiply`, `_divide`, `_remainder` and each with
+  `_integer`; `IC_NDB_ERROR_PROGRAM_OVERFLOW` (854) and
+  `IC_NDB_ERROR_PROGRAM_DIVISOR` (887), both in the error table now.
+- A sum can fail too: the data node says 854 of one that does not fit
+  64 bits, seen live. So `add` and `subtract` are values that can
+  fail, as a product and a division are, and are worked out where
+  their answer is known without them; 11.7's review had them left
+  out. The model of the interpreter says 854 of them.
+- Tests. Unit: the words of each; each value and each instruction on
+  the model, with a divisor of 0 (887), what does not fit (854) and an
+  integer of 0 at the finish; a division, a product and a sum whose
+  answer is not needed. Integration, the `math_` group: each value
+  assigned for a positive and a negative row and a NULL, with integers
+  in the instructions; an unsigned column halved and what is over of
+  it; an unsigned value with a signed one below 0; the greatest
+  unsigned value doubled and the least signed one divided by −1 and
+  less 1 (854), a sum of two registers and each `_integer` form that
+  does not fit; a divisor of 0 from a row and from an input (887);
+  both codes on an operation that ignores errors, whose transaction
+  commits with the row as it was; a
+  scan filtered by what is over, and ended by a divisor of 0; a loop
+  that adds a number's digits, and every instruction on registers in
+  one program. The C API's program test builds both kinds through the
+  header.
+- Not in it: doubles in registers; an example.
+
+### 11.9 LIKE and NOT LIKE (2026-12-03)
+
+The third thing asked for with the codes of 11.5 and the bitwise AND
+of 11.7. Not yet seen by the author (Q22).
+
+- `ProgramWriter` had the two comparisons, marked for later, and a
+  column test that takes any value; nothing new in it.
+- `ProgramBuilder`: the conditions `like(a, pattern)` and
+  `not_like(a, pattern)`, each one column test with the pattern bare
+  (chapter 05 §9.3). The column is of characters or of bytes, the
+  pattern not empty.
+- `InstructionBuilder`: `jump_if_like(column, pattern, to)` and
+  `jump_if_not_like`, its first tests of a column; a NULL goes on.
+- C: `ic_program_like`, `ic_program_not_like`,
+  `ic_instructions_jump_if_like`, `ic_instructions_jump_if_not_like`.
+- Tests. Unit: MySQL's words for `name LIKE 'r1%'` (chapter 05 §9.6),
+  NOT LIKE, the two in an OR, and by instructions, with a column on
+  disk; a column of
+  integers, a value that is no column, no pattern and one too long at
+  the finish. The model of the interpreter has no characters and runs
+  none of them. Integration, the `like_` group: thirty-five patterns over a
+  `VARCHAR`, a `CHAR`, a `VARBINARY`, a long `VARCHAR`, a `BINARY`, a
+  long `VARBINARY`, the collation a table has when none is named
+  (`utf8mb4_0900_ai_ci`) and a latin1 column with a pattern in
+  latin1, one ending in the escape character among them, each as LIKE
+  and as NOT LIKE, by both builders, on a scan, the rows compared with
+  those MySQL finds: `%`, `_`, each escaped, a character of two bytes,
+  a collation without case or accents, a `CHAR`'s spaces, NULLs and
+  empty values; a LIKE with AND, OR, NOT and IS NULL; an update guarded
+  by a LIKE and checked by one with a code, and by instructions with a
+  code for a NULL. The C API's program test scans with both.
+- Not in it: an escape character of the caller's choosing, which the
+  data node does not take; an empty pattern; the other column tests in
+  the `InstructionBuilder`; an example.
 
 ## Phase 12 — BLOB, TEXT and JSON (about 7 weeks)
 

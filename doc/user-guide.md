@@ -598,13 +598,15 @@ bottom-up, each giving an id, and compiles them into a program:
 
 - values: a column, `column(id)`; a constant, `constant(&rec, row, id)`,
   the value column `id` has in a row laid out by `rec`; an integer,
-  `integer(n)`; an input, `input(n)`; `add(a, b)` and
-  `subtract(a, b)`; and the bitwise ones, `bit_and(a, b)`,
+  `integer(n)`; an input, `input(n)`; `add(a, b)`, `subtract(a, b)`,
+  `multiply(a, b)`, `divide(a, b)` and `remainder(a, b)`
+  ("Arithmetic" below); and the bitwise ones, `bit_and(a, b)`,
   `bit_or(a, b)`, `bit_xor(a, b)`, `bit_not(a)`, `shift_left(a, count)`
   and `shift_right(a, count)` ("Bitwise values" below);
 - conditions: `compare(cmp, a, b)` with `Cmp::Eq`, `Ne`, `Lt`, `Le`,
   `Gt` and `Ge` (`IC_CMP_EQ` and so on), `is_null(a)` and
-  `is_not_null(a)`, joined by `and(x, y)`, `or(x, y)` and `not(x)`;
+  `is_not_null(a)`, `like(a, pattern)` and `not_like(a, pattern)`
+  ("Patterns" below), joined by `and(x, y)`, `or(x, y)` and `not(x)`;
 - assignments, for an update: `assign(column, value)`, and
   `assign_if(column, value, cond)` for one that happens only where its
   own condition holds;
@@ -748,6 +750,103 @@ not what it runs, so it takes programs that come to it: of checks of a
 column against a constant that all pass, 2600 ran and 2700 did not
 (RonDB 26.10.1, 2026-11-23).
 
+**Arithmetic.** `add`, `subtract`, `multiply`, `divide` and
+`remainder` work on integers of 64 bits and stand wherever a value
+does: compared in a condition, or assigned to an integer column of 32
+or 64 bits. A NULL in gives a NULL out. The rows whose `id` input 0
+divides, and `price` raised by input 1 percent:
+
+```rust
+let id = b.column(id_column);
+let by = b.input(0);
+let over = b.remainder(id, by);
+let zero = b.integer(0);
+let divides = b.compare(Cmp::Eq, over, zero);
+
+let price = b.column(price_id);
+let percent = b.input(1);
+let hundred = b.integer(100);
+let part = b.multiply(price, percent);
+let rise = b.divide(part, hundred);
+let raised = b.add(price, rise);
+b.assign(price_id, raised);
+let program = b.finish(Some(divides))?;
+```
+
+```c
+IC_PROGRAM_VALUE over = ic_program_remainder(
+    b, ic_program_column(b, id_column), ic_program_input(b, 0));
+IC_PROGRAM_COND divides = ic_program_compare(
+    b, IC_CMP_EQ, over, ic_program_integer(b, 0));
+IC_PROGRAM_VALUE price = ic_program_column(b, price_id);
+IC_PROGRAM_VALUE part =
+    ic_program_multiply(b, price, ic_program_input(b, 1));
+IC_PROGRAM_VALUE rise =
+    ic_program_divide(b, part, ic_program_integer(b, 100));
+ic_program_assign(b, price_id, ic_program_add(b, price, rise));
+ret = ic_program_builder_finish(b, divides, &program);
+```
+
+- A division is of integers: what is over is dropped, so 45 divided by
+  7 is 6 and -45 by 7 is -6. `remainder` gives what is over, with the
+  sign of what was divided: 3 and -3.
+- A divisor of 0 fails. An integer of 0 fails the finish
+  (`IC_ERROR_BAD_PROGRAM`); a 0 a row or an input gives fails the
+  operation with 887, and ends a scan with it.
+- A result that does not fit 64 bits fails the operation with 854: a
+  sum, a difference or a product too great, and the least signed
+  number divided by -1.
+- A value of an unsigned column is unsigned, so a BIGINT UNSIGNED of
+  18446744073709551615 halved is 9223372036854775807. With a signed
+  value below 0 the result is signed where it is below 0: such a 3
+  times -45 is -135. Integers and inputs are signed.
+- A sum, a product and a division are made even where their answer is
+  not needed: `is_not_null` of a division by an input of 0 fails as
+  any other use of it does.
+
+**Patterns.** `like(column, pattern)` is SQL's LIKE and
+`not_like(column, pattern)` its NOT LIKE, conditions as a comparison is
+one, on a scan's filter or an operation's condition or check. The data
+node does the matching, so rows that do not match are never sent. The
+rows whose `name` starts with `r1`:
+
+```rust
+let name = b.column(name_id);
+let starts = b.like(name, b"r1%");
+let filter = b.finish(Some(starts))?;
+```
+
+```c
+IC_PROGRAM_VALUE name = ic_program_column(b, name_id);
+ret = ic_program_builder_finish(
+    b, ic_program_like(b, name, (const uint8_t *)"r1%", 3), &filter);
+```
+
+- In the pattern `%` stands for any characters, none too, and `_` for
+  exactly one, of one byte or of several. A `\` before `%`, `_` or
+  `\` makes it that character: `100\%` matches `100%` only. There is
+  no choosing another escape character.
+- The column is one of characters or of bytes: `CHAR`, `VARCHAR`,
+  `BINARY` and `VARBINARY` of any length. Another kind, a `TEXT` or a
+  `BLOB` among them, fails the finish (`IC_ERROR_NOT_SUPPORTED`), as a
+  value that is no column does.
+- The pattern is bytes in the column's character set, with no length
+  before them, and is copied. UTF-8 is right for a `utf8mb4` column,
+  and for any column while the pattern is ASCII.
+- The column's collation says which characters are the same, as in
+  MySQL: under `utf8mb4_general_ci` the pattern `r1%` matches `R12` and
+  `SMORGAS` matches `smörgås`; a `VARBINARY` matches byte for byte.
+- The spaces a `CHAR` is filled with are no part of its value: `abc`
+  matches a `CHAR(6)` holding `abc`, and `abc   ` does not.
+  The zero bytes a `BINARY` is filled with are part of it, as in
+  MySQL: `ab` does not match a `BINARY(4)` holding `ab`, and `ab%`
+  does.
+- A NULL column is unknown to both, so neither `like` nor `not_like`
+  finds its row; `is_null` does.
+- A pattern is not empty (`IC_ERROR_BAD_PROGRAM` at the finish): for
+  the rows whose column is empty, compare it with an empty constant.
+  It is 65 535 bytes at most.
+
 **Bitwise values.** `bit_and`, `bit_or`, `bit_xor`, `bit_not`,
 `shift_left` and `shift_right` work on integers of 64 bits, as the sums
 do, and stand wherever a value does: compared in a condition, or
@@ -795,7 +894,9 @@ same way, with the same inputs.
   `read_input(reg, n)`, `set_integer(reg, value)`, `set_null(reg)`;
   `add(dest, a, b)`, `subtract(dest, a, b)`, and
   `add_integer(dest, src, k)` and `subtract_integer(dest, src, k)` for
-  a constant up to 65535 in one instruction;
+  a constant up to 65535 in one instruction; `multiply`, `divide` and
+  `remainder` (`dest, a, b`) and their `_integer` forms the same way,
+  a division by an integer of 0 failing the finish;
 - bits: `bit_and`, `bit_or`, `bit_xor` (`dest, a, b`), each with an
   `_integer` form as the sums have, `bit_not(dest, src)`, and
   `shift_left` and `shift_right` by a register's count or, as
@@ -809,6 +910,10 @@ same way, with the same inputs.
 - jumps: `jump(label)`, `jump_if(cmp, a, b, label)` on two registers,
   `jump_if_null(reg, label)` and `jump_if_value(reg, label)`. A jump to
   a label placed before it goes backwards, which is a loop;
+- patterns: `jump_if_like(column, pattern, label)` and
+  `jump_if_not_like(column, pattern, label)`, on a column of characters
+  or of bytes and not on a register, the pattern as "Patterns" has it.
+  A NULL column takes neither jump and goes on;
 - endings: `accept()`; `refuse()`, as a missed condition, 6000 or 626
   by the abort option and a row passed over in a scan; and
   `refuse_with(code)` with a code of your own, 6001 to 6999, on key
@@ -1210,8 +1315,10 @@ asked for once it has completed.
 | 626 | no row with that key; or a program's condition did not hold, on an operation that ignores errors | user |
 | 630 | a row with that key is there already | user |
 | 893 | the row would break a unique index; the error data names it | user |
+| 854 | a program worked out a number that does not fit 64 bits | user |
 | 878 | a program compared a register that was NULL | user |
 | 886 | a program ran too long on a row and the data node ended it | user |
+| 887 | a program divided by 0 | user |
 | 891 | a program shifted by a count of bits that is not 0 to 63 | user |
 | 6000 | a program's condition did not hold, on an operation that aborts on error | user |
 | 6001–6999 | the row missed a check of a program, which refused it with this code of the application's own | user |

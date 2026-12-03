@@ -569,6 +569,17 @@
 #define IC_NDB_ERROR_PROGRAM_SHIFT 891
 
 /*
+ A program worked out a number that does not fit 64 bits (an NDB
+ error).
+ */
+#define IC_NDB_ERROR_PROGRAM_OVERFLOW 854
+
+/*
+ A program divided by 0 (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_DIVISOR 887
+
+/*
  A text that is not a connectstring.
  */
 #define IC_ERROR_PARSE_CONNECTSTRING 7056
@@ -3881,6 +3892,44 @@ IC_PROGRAM_VALUE ic_program_subtract(IC_PROGRAM_BUILDER *builder,
                                      IC_PROGRAM_VALUE b);
 
 /*
+ `a × b`, NULL if either is. A product that does not fit 64 bits
+ fails the operation (`IC_NDB_ERROR_PROGRAM_OVERFLOW`).
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_VALUE ic_program_multiply(IC_PROGRAM_BUILDER *builder,
+                                     IC_PROGRAM_VALUE a,
+                                     IC_PROGRAM_VALUE b);
+
+/*
+ `a ÷ b`, what is over dropped, NULL if either is. A divisor of 0
+ fails the finish where it is an integer (`IC_ERROR_BAD_PROGRAM`),
+ and the operation where it is a value
+ (`IC_NDB_ERROR_PROGRAM_DIVISOR`).
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_VALUE ic_program_divide(IC_PROGRAM_BUILDER *builder,
+                                   IC_PROGRAM_VALUE a,
+                                   IC_PROGRAM_VALUE b);
+
+/*
+ What is over of `a ÷ b`, with `a`'s sign, NULL if either is. A
+ divisor of 0 fails as `ic_program_divide`'s does.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_VALUE ic_program_remainder(IC_PROGRAM_BUILDER *builder,
+                                      IC_PROGRAM_VALUE a,
+                                      IC_PROGRAM_VALUE b);
+
+/*
  `a AND b`, bit by bit, NULL if either is.
 
  # Safety
@@ -3961,6 +4010,38 @@ IC_PROGRAM_COND ic_program_compare(IC_PROGRAM_BUILDER *builder,
                                    uint32_t cmp,
                                    IC_PROGRAM_VALUE a,
                                    IC_PROGRAM_VALUE b);
+
+/*
+ True if `a`, a column of characters or of bytes, matches the
+ `len` bytes of `pattern` as SQL's LIKE has it; unknown if the column
+ is NULL. In the pattern `%` stands for any characters, `_` for one,
+ and `\` before either, or before itself, for that character. The
+ pattern is in the column's character set, is copied, and is not
+ empty: an empty one, a value that is no column and a column of
+ another kind fail the finish. `IC_PROGRAM_NONE` for a null `pattern`.
+
+ # Safety
+
+ As `ic_program_column`; `pattern` is null or points to `len`
+ readable bytes.
+ */
+IC_PROGRAM_COND ic_program_like(IC_PROGRAM_BUILDER *builder,
+                                IC_PROGRAM_VALUE a,
+                                const uint8_t *pattern,
+                                size_t len);
+
+/*
+ True if `a` does not match `pattern`; unknown if the column is NULL.
+ As `ic_program_like` otherwise.
+
+ # Safety
+
+ As `ic_program_like`.
+ */
+IC_PROGRAM_COND ic_program_not_like(IC_PROGRAM_BUILDER *builder,
+                                    IC_PROGRAM_VALUE a,
+                                    const uint8_t *pattern,
+                                    size_t len);
 
 /*
  True if `a` is NULL.
@@ -4265,6 +4346,85 @@ int32_t ic_instructions_subtract_integer(IC_INSTRUCTION_BUILDER *builder,
                                          uint16_t value);
 
 /*
+ R`dest` = R`a` × R`b`; NULL if either is. A product that does not
+ fit 64 bits fails the program (`IC_NDB_ERROR_PROGRAM_OVERFLOW`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_multiply(IC_INSTRUCTION_BUILDER *builder,
+                                 uint32_t dest,
+                                 uint32_t a,
+                                 uint32_t b);
+
+/*
+ R`dest` = R`src` × `value`, in one instruction; NULL if R`src` is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_multiply_integer(IC_INSTRUCTION_BUILDER *builder,
+                                         uint32_t dest,
+                                         uint32_t src,
+                                         uint16_t value);
+
+/*
+ R`dest` = R`a` ÷ R`b`, what is over dropped; NULL if either is. A
+ divisor of 0 fails the program (`IC_NDB_ERROR_PROGRAM_DIVISOR`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_divide(IC_INSTRUCTION_BUILDER *builder,
+                               uint32_t dest,
+                               uint32_t a,
+                               uint32_t b);
+
+/*
+ R`dest` = R`src` ÷ `value`, in one instruction; NULL if R`src` is.
+ A `value` of 0 fails the finish (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_divide_integer(IC_INSTRUCTION_BUILDER *builder,
+                                       uint32_t dest,
+                                       uint32_t src,
+                                       uint16_t value);
+
+/*
+ R`dest` = what is over of R`a` ÷ R`b`, with R`a`'s sign; NULL if
+ either is. A divisor of 0 fails the program
+ (`IC_NDB_ERROR_PROGRAM_DIVISOR`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_remainder(IC_INSTRUCTION_BUILDER *builder,
+                                  uint32_t dest,
+                                  uint32_t a,
+                                  uint32_t b);
+
+/*
+ R`dest` = what is over of R`src` ÷ `value`, in one instruction;
+ NULL if R`src` is. A `value` of 0 fails the finish
+ (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_remainder_integer(IC_INSTRUCTION_BUILDER *builder,
+                                          uint32_t dest,
+                                          uint32_t src,
+                                          uint16_t value);
+
+/*
  R`dest` = R`a` AND R`b`, bit by bit; NULL if either is.
 
  # Safety
@@ -4428,6 +4588,39 @@ int32_t ic_instructions_jump(IC_INSTRUCTION_BUILDER *builder,
 int32_t ic_instructions_jump_if_null(IC_INSTRUCTION_BUILDER *builder,
                                      uint32_t reg,
                                      IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if `column`, one of characters or of bytes, matches
+ the `len` bytes of `pattern` as SQL's LIKE has it, else go on; a
+ NULL column goes on. The pattern is as `ic_program_like`'s: an
+ empty one and a column of another kind fail the finish.
+ `IC_ERROR_NULL_POINTER` for a null `pattern`.
+
+ # Safety
+
+ As `ic_instructions_place`; `pattern` is null or points to `len`
+ readable bytes.
+ */
+int32_t ic_instructions_jump_if_like(IC_INSTRUCTION_BUILDER *builder,
+                                     uint32_t column,
+                                     const uint8_t *pattern,
+                                     size_t len,
+                                     IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if `column` does not match `pattern`, else go on; a
+ NULL column goes on, as one that matches does. As
+ `ic_instructions_jump_if_like` otherwise.
+
+ # Safety
+
+ As `ic_instructions_jump_if_like`.
+ */
+int32_t ic_instructions_jump_if_not_like(IC_INSTRUCTION_BUILDER *builder,
+                                         uint32_t column,
+                                         const uint8_t *pattern,
+                                         size_t len,
+                                         IC_PROGRAM_LABEL to);
 
 /*
  Jump to `to` if R`reg` holds a value, else go on.

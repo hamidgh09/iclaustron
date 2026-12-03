@@ -1243,8 +1243,37 @@ between them, without subroutine ids for the caller to keep:
   also where its answer is known without it, in `is_null` and
   `is_not_null` of a value that is never NULL and in a comparison with
   a NULL constant, so that a count that is none fails there as
-  elsewhere; a sum cannot fail and is left out as before. In C,
+  elsewhere. In C,
   `ic_program_bit_and` and the like, each giving an `IC_PROGRAM_VALUE`.
+
+- **Patterns (phase 11.9, 2026-12-03)**: `like(a, pattern)` and
+  `not_like(a, pattern)` on the builder, conditions as `compare` is
+  one; `not_like` is `not` of `like`. `a` is a column of characters or
+  of bytes (`CHAR`, `VARCHAR`, `BINARY`, `VARBINARY`, short or long),
+  anything else failing the finish (`IC_ERROR_NOT_SUPPORTED`); the
+  pattern is bytes in the column's character set, copied, and not
+  empty (`IC_ERROR_BAD_PROGRAM`), since a value of no bytes is a NULL
+  to the data node. Each is one column test (chapter 05 §9.3), LIKE or
+  NOT LIKE by where it is to jump, with the NULL rule a comparison has,
+  so a NULL column is unknown. `%`, `_` and the `\` before them are
+  the data node's, as is the collation. In C, `ic_program_like(b, a,
+  pattern, len)` and `ic_program_not_like`.
+
+- **Products and divisions (phase 11.8, 2026-12-01)**: `multiply(a,
+  b)`, `divide(a, b)` and `remainder(a, b)` on the builder, values as
+  the bitwise ones are and worked out the same way; an integer of 0 to
+  65 535 stands in the instruction, on either side of a product. A
+  NULL in is a NULL out. A division is of integers and drops what is
+  over, which `remainder` gives with the sign of what was divided. A
+  division by an integer of 0 fails the finish
+  (`IC_ERROR_BAD_PROGRAM`); by a value of 0, the operation (887). A
+  result that does not fit 64 bits fails the operation (854), a sum's
+  too. The result is unsigned where either value is and it is not
+  below 0 (chapter 05 §9.2). All of them, and since this phase `add`
+  and `subtract` with them, are values that can fail and are worked
+  out where their answer is known without them. In C,
+  `ic_program_multiply`, `ic_program_divide` and
+  `ic_program_remainder`.
 
 C follows the Rust API by the ABI's rules below, as the scans' did.
 
@@ -1275,7 +1304,10 @@ seen by the author: its names and its shape are Q22.
     and their `_integer` forms (`dest, src, u16`), `bit_not(dest,
     src)`, `shift_left` and `shift_right` (`dest, a, count`, the count
     a register) and `shift_left_integer` and `shift_right_integer`
-    (`dest, src, count`, 0 to 63, another failing the finish).
+    (`dest, src, count`, 0 to 63, another failing the finish);
+  - since phase 11.8, `multiply`, `divide`, `remainder` (`dest, a,
+    b`) and their `_integer` forms (`dest, src, u16`), a division by
+    an integer of 0 failing the finish.
 - **Labels**: `label()` hands out a `Label`, `place(label)` puts it
   before the next instruction, once. A jump may come before or after
   its label is placed; one after goes backwards. A label's number has
@@ -1285,7 +1317,12 @@ seen by the author: its names and its shape are Q22.
   number here; the marks go round after 65 534 builders. A builder
   hands out 65 536 labels at most.
 - **Jumps**: `jump(to)`, `jump_if(cmp, a, b, to)` with the `Cmp` of
-  conditions, `jump_if_null(reg, to)`, `jump_if_value(reg, to)`.
+  conditions, `jump_if_null(reg, to)`, `jump_if_value(reg, to)`. Since
+  phase 11.9, `jump_if_like(column, pattern, to)` and
+  `jump_if_not_like(column, pattern, to)`, the first tests of a column
+  in this builder: on a column of characters or of bytes, which may be
+  on disk, with the rule that a NULL goes on, so that the two together
+  tell a NULL from the rest.
 - **Endings**: `accept()`; `refuse()`, whose word is among those
   rewritten as the program goes out, 626 or 6000; `refuse_with(code)`,
   6001 to 6999, which makes the program one with codes of its own, so
@@ -1316,14 +1353,18 @@ In C: `ic_instructions_create(def, &b)`, `ic_instructions_free(b)`,
 instruction, each returning 0 unless its builder is null:
 `ic_instructions_place`, `_read_column`, `_write_column`,
 `_set_integer`, `_set_null`, `_read_input`, `_add`, `_subtract`,
-`_add_integer`, `_subtract_integer`, `_bit_and`, `_bit_or`, `_bit_xor`
+`_add_integer`, `_subtract_integer`, `_multiply`, `_divide`,
+`_remainder`, `_bit_and`, `_bit_or`, `_bit_xor`
 and each with `_integer`, `_bit_not`, `_shift_left`, `_shift_right` and
 each with `_integer`, `_jump`, `_jump_if`,
-`_jump_if_null`, `_jump_if_value`, `_accept`, `_refuse`,
+`_jump_if_null`, `_jump_if_value`, `_jump_if_like`,
+`_jump_if_not_like` (`b, column, pattern, len, to`), `_accept`, `_refuse`,
 `_refuse_with`; then `ic_instructions_finish(b, &program)`.
 `IC_NDB_ERROR_PROGRAM_NULL_REGISTER` (878),
-`IC_NDB_ERROR_PROGRAM_TOO_LONG` (886) and `IC_NDB_ERROR_PROGRAM_SHIFT`
-(891) name what the data node says of a program that goes wrong.
+`IC_NDB_ERROR_PROGRAM_TOO_LONG` (886), `IC_NDB_ERROR_PROGRAM_SHIFT`
+(891), `IC_NDB_ERROR_PROGRAM_OVERFLOW` (854) and
+`IC_NDB_ERROR_PROGRAM_DIVISOR` (887) name what the data node says of a
+program that goes wrong.
 
 ### AUTO_INCREMENT (phase 9.2; agreed with the author 2026-10-20)
 

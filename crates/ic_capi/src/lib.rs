@@ -276,6 +276,11 @@ pub const IC_NDB_ERROR_PROGRAM_TOO_LONG: i32 = 886;
 /// A program shifted by a count of bits that is not 0 to 63 (an NDB
 /// error).
 pub const IC_NDB_ERROR_PROGRAM_SHIFT: i32 = 891;
+/// A program worked out a number that does not fit 64 bits (an NDB
+/// error).
+pub const IC_NDB_ERROR_PROGRAM_OVERFLOW: i32 = 854;
+/// A program divided by 0 (an NDB error).
+pub const IC_NDB_ERROR_PROGRAM_DIVISOR: i32 = 887;
 
 /// A text that is not a connectstring.
 pub const IC_ERROR_PARSE_CONNECTSTRING: i32 = 7056;
@@ -6826,6 +6831,59 @@ pub unsafe extern "C" fn ic_program_subtract(
   unsafe { on_builder(builder, |pb| pb.subtract(a, b).as_u32()) }
 }
 
+/// `a × b`, NULL if either is. A product that does not fit 64 bits
+/// fails the operation (`IC_NDB_ERROR_PROGRAM_OVERFLOW`).
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_multiply(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  b: IcProgramValue,
+) -> IcProgramValue {
+  let (a, b) = (Value::from_u32(a), Value::from_u32(b));
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.multiply(a, b).as_u32()) }
+}
+
+/// `a ÷ b`, what is over dropped, NULL if either is. A divisor of 0
+/// fails the finish where it is an integer (`IC_ERROR_BAD_PROGRAM`),
+/// and the operation where it is a value
+/// (`IC_NDB_ERROR_PROGRAM_DIVISOR`).
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_divide(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  b: IcProgramValue,
+) -> IcProgramValue {
+  let (a, b) = (Value::from_u32(a), Value::from_u32(b));
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.divide(a, b).as_u32()) }
+}
+
+/// What is over of `a ÷ b`, with `a`'s sign, NULL if either is. A
+/// divisor of 0 fails as `ic_program_divide`'s does.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_remainder(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  b: IcProgramValue,
+) -> IcProgramValue {
+  let (a, b) = (Value::from_u32(a), Value::from_u32(b));
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.remainder(a, b).as_u32()) }
+}
+
 /// `a AND b`, bit by bit, NULL if either is.
 ///
 /// # Safety
@@ -6945,6 +7003,58 @@ pub unsafe extern "C" fn ic_program_compare(
   let (a, b) = (Value::from_u32(a), Value::from_u32(b));
   // SAFETY: the caller's promise.
   unsafe { on_builder(builder, |pb| pb.compare(cmp, a, b).as_u32()) }
+}
+
+/// True if `a`, a column of characters or of bytes, matches the
+/// `len` bytes of `pattern` as SQL's LIKE has it; unknown if the column
+/// is NULL. In the pattern `%` stands for any characters, `_` for one,
+/// and `\` before either, or before itself, for that character. The
+/// pattern is in the column's character set, is copied, and is not
+/// empty: an empty one, a value that is no column and a column of
+/// another kind fail the finish. `IC_PROGRAM_NONE` for a null `pattern`.
+///
+/// # Safety
+///
+/// As `ic_program_column`; `pattern` is null or points to `len`
+/// readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_like(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  pattern: *const u8,
+  len: usize,
+) -> IcProgramCond {
+  if pattern.is_null() {
+    return IC_PROGRAM_NONE;
+  }
+  let a = Value::from_u32(a);
+  // SAFETY: the caller's promise.
+  let pattern = unsafe { std::slice::from_raw_parts(pattern, len) };
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.like(a, pattern).as_u32()) }
+}
+
+/// True if `a` does not match `pattern`; unknown if the column is NULL.
+/// As `ic_program_like` otherwise.
+///
+/// # Safety
+///
+/// As `ic_program_like`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_not_like(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  pattern: *const u8,
+  len: usize,
+) -> IcProgramCond {
+  if pattern.is_null() {
+    return IC_PROGRAM_NONE;
+  }
+  let a = Value::from_u32(a);
+  // SAFETY: the caller's promise.
+  let pattern = unsafe { std::slice::from_raw_parts(pattern, len) };
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.not_like(a, pattern).as_u32()) }
 }
 
 /// True if `a` is NULL.
@@ -7458,6 +7568,109 @@ pub unsafe extern "C" fn ic_instructions_subtract_integer(
   unsafe { on_instructions(builder, |b| b.subtract_integer(dest, src, value)) }
 }
 
+/// R`dest` = R`a` × R`b`; NULL if either is. A product that does not
+/// fit 64 bits fails the program (`IC_NDB_ERROR_PROGRAM_OVERFLOW`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_multiply(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  a: u32,
+  b: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.multiply(dest, a, b)) }
+}
+
+/// R`dest` = R`src` × `value`, in one instruction; NULL if R`src` is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_multiply_integer(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+  value: u16,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.multiply_integer(dest, src, value)) }
+}
+
+/// R`dest` = R`a` ÷ R`b`, what is over dropped; NULL if either is. A
+/// divisor of 0 fails the program (`IC_NDB_ERROR_PROGRAM_DIVISOR`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_divide(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  a: u32,
+  b: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.divide(dest, a, b)) }
+}
+
+/// R`dest` = R`src` ÷ `value`, in one instruction; NULL if R`src` is.
+/// A `value` of 0 fails the finish (`IC_ERROR_BAD_PROGRAM`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_divide_integer(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+  value: u16,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.divide_integer(dest, src, value)) }
+}
+
+/// R`dest` = what is over of R`a` ÷ R`b`, with R`a`'s sign; NULL if
+/// either is. A divisor of 0 fails the program
+/// (`IC_NDB_ERROR_PROGRAM_DIVISOR`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_remainder(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  a: u32,
+  b: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.remainder(dest, a, b)) }
+}
+
+/// R`dest` = what is over of R`src` ÷ `value`, in one instruction;
+/// NULL if R`src` is. A `value` of 0 fails the finish
+/// (`IC_ERROR_BAD_PROGRAM`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_remainder_integer(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+  value: u16,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.remainder_integer(dest, src, value)) }
+}
+
 /// R`dest` = R`a` AND R`b`, bit by bit; NULL if either is.
 ///
 /// # Safety
@@ -7678,6 +7891,65 @@ pub unsafe extern "C" fn ic_instructions_jump_if_null(
   // SAFETY: the caller's promise.
   unsafe {
     on_instructions(builder, |b| b.jump_if_null(reg, Label::from_u32(to)))
+  }
+}
+
+/// Jump to `to` if `column`, one of characters or of bytes, matches
+/// the `len` bytes of `pattern` as SQL's LIKE has it, else go on; a
+/// NULL column goes on. The pattern is as `ic_program_like`'s: an
+/// empty one and a column of another kind fail the finish.
+/// `IC_ERROR_NULL_POINTER` for a null `pattern`.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`; `pattern` is null or points to `len`
+/// readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_like(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  pattern: *const u8,
+  len: usize,
+  to: IcProgramLabel,
+) -> i32 {
+  if pattern.is_null() {
+    return err::IC_ERROR_NULL_POINTER;
+  }
+  // SAFETY: the caller's promise.
+  let pattern = unsafe { std::slice::from_raw_parts(pattern, len) };
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |b| {
+      b.jump_if_like(column, pattern, Label::from_u32(to))
+    })
+  }
+}
+
+/// Jump to `to` if `column` does not match `pattern`, else go on; a
+/// NULL column goes on, as one that matches does. As
+/// `ic_instructions_jump_if_like` otherwise.
+///
+/// # Safety
+///
+/// As `ic_instructions_jump_if_like`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_not_like(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  pattern: *const u8,
+  len: usize,
+  to: IcProgramLabel,
+) -> i32 {
+  if pattern.is_null() {
+    return err::IC_ERROR_NULL_POINTER;
+  }
+  // SAFETY: the caller's promise.
+  let pattern = unsafe { std::slice::from_raw_parts(pattern, len) };
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |b| {
+      b.jump_if_not_like(column, pattern, Label::from_u32(to))
+    })
   }
 }
 
@@ -8623,6 +8895,8 @@ mod tests {
       IC_NDB_ERROR_PROGRAM_NULL_REGISTER,
       IC_NDB_ERROR_PROGRAM_TOO_LONG,
       IC_NDB_ERROR_PROGRAM_SHIFT,
+      IC_NDB_ERROR_PROGRAM_OVERFLOW,
+      IC_NDB_ERROR_PROGRAM_DIVISOR,
     ] {
       assert!(ic_port::ndb_err::is_known(code), "{}", code);
       assert!(IcError::new(code).is_ndb_error());

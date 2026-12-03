@@ -2472,12 +2472,16 @@ basic interpreter of phase 9.1 needs these:
 | 26 | `TEST_COLUMN_PARAM` | as 23, against a parameter |
 | 27 | `TEST_COLUMN_COLUMN` | as 23, against another column of the row |
 | 28, 29 | `SHIFT_LEFT`, `SHIFT_RIGHT` | R3 = R1 shifted by R2 bits (phase 11.7) |
+| 30, 31 | `MULTIPLY`, `DIVIDE` | R3 = R1 × R2, R1 ÷ R2 (phase 11.8) |
 | 32, 33, 34 | `BIT_AND`, `BIT_OR`, `BIT_XOR` | R3 = R1 with R2, bit by bit (phase 11.7) |
+| 35 | `REMAINDER` | R3 = what is over of R1 ÷ R2 (phase 11.8) |
 | 36 | `BIT_NOT` | R3 = R1 with every bit inverted (phase 11.7) |
 | 71 | `ADD_IMM` | R3 = R1 + the field |
 | 72 | `SUBTRACT_IMM` | R3 = R1 − the field |
 | 92, 93 | `SHIFT_LEFT_IMM`, `SHIFT_RIGHT_IMM` | R3 = R1 shifted by the field's bits (phase 11.7) |
+| 94, 95 | `MULTIPLY_IMM`, `DIVIDE_IMM` | R3 = R1 × the field, R1 ÷ the field (phase 11.8) |
 | 96, 97, 98 | `BIT_AND_IMM`, `BIT_OR_IMM`, `BIT_XOR_IMM` | R3 = R1 with the field (phase 11.7) |
+| 99 | `REMAINDER_IMM` | R3 = what is over of R1 ÷ the field (phase 11.8) |
 | 121 | `READ_INPUT` | R1 = the input in the field, one of 16 opaque 8-byte values (§9.5) |
 
 Described, for later:
@@ -2540,7 +2544,38 @@ value is, the count included: −12 shifted right by an unsigned
 column's 1 is 0x7FFFFFFFFFFFFFFA. Read in the code and not tried: a
 double in a register is refused (878).
 
+Multiply, divide and remainder, as read in the code and then seen on
+a 26.10 cluster (2026-12-01, phase 11.8): laid out as the bitwise
+ones, the result in R3 and 64 more with the field, which is taken as a
+signed number of 0 to 65 535. A NULL in R1 or R2 gives NULL. A divisor
+of 0 is error 887, from a register or the field. Signed values divide
+as C's do, towards 0, and what is over has the sign of R1: −45 by 7 is
+−6, with −3 over. A result beyond 64 bits is error 854: a product, the
+least signed value divided by −1, and, seen the same day, a sum or a
+difference (the least signed value less 1). With an unsigned value in
+either register the result is unsigned where it is not below 0 and
+signed where it is: a BIGINT UNSIGNED column of 2^64 − 1 by 2 is
+2^63 − 1 and doubled is 854, and such a 3 times −45 is −135. Read in
+the code and not tried: with a double in either register the result
+is a double.
+
 ### 9.3 Column tests (23, 26, 27)
+
+LIKE and NOT LIKE (comparisons 6 and 7), as read in the code and then
+seen on a 26.10 cluster (2026-12-03, phase 11.9): the value is the
+pattern, bare, and the column is matched by its type's own matcher
+with the column's collation, `%` for any characters, `_` for one and
+`\` before either. A `CHAR`'s trailing spaces are dropped before it is
+matched. A type with no matcher, an integer, is error 40. A value of
+length 0 is a NULL, so a pattern of no bytes cannot be sent. With a
+NULL column the NULL rule decides, as for a comparison. Every pattern
+tried found the rows MySQL finds with it, on `VARCHAR` with
+`utf8mb4_general_ci`, `CHAR` with `latin1_swedish_ci`, `VARBINARY` and
+a `VARCHAR(300)` with `latin1_bin`, and on `utf8mb4_0900_ai_ci`,
+`BINARY` (whose zero bytes are part of the value: `ab` does not match
+a `BINARY(4)` of `ab`), `VARBINARY(300)` and a latin1 column with a
+latin1 pattern. A pattern that ends in `\` matches a value that ends
+in one.
 
 Two words, and for 23 the value after them:
 
@@ -2776,7 +2811,8 @@ our answers with MySQL's. An assignment reads the column into a
 register, sets or adds, and writes it back. More than eight live
 values is
 `IC_ERROR_CONDITION_TOO_COMPLEX` in 0.3, spilling to memory comes
-later, and LIKE (comparison 6) too. Regular expressions have
+later; LIKE (comparisons 6 and 7) came in phase 11.9. Regular
+expressions have
 no instruction and are evaluated in the API after the row comes, a
 documented limitation.
 

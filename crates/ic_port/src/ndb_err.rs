@@ -533,6 +533,16 @@ const IC_NDB_ERRORS: &[ErrorEntry] = &[
     text: "The program ran too long on a row and was ended",
   },
   ErrorEntry {
+    code: 854,
+    class: ErrorClass::Application,
+    text: "The program worked out a number that does not fit 64 bits",
+  },
+  ErrorEntry {
+    code: 887,
+    class: ErrorClass::Application,
+    text: "The program divided by 0",
+  },
+  ErrorEntry {
     code: 891,
     class: ErrorClass::Application,
     text: "The program shifted by a count of bits that is not 0 to 63",

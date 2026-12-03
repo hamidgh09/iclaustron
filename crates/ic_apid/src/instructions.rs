@@ -53,7 +53,10 @@ use ic_port::err;
 use ic_port::IcError;
 use ic_signals::interp;
 use ic_signals::interp::BitOp;
+use ic_signals::interp::ColumnCmp;
 use ic_signals::interp::Label as Place;
+use ic_signals::interp::MathOp;
+use ic_signals::interp::NullRule;
 use ic_signals::interp::ProgramWriter;
 use ic_signals::table_props;
 
@@ -268,6 +271,62 @@ impl InstructionBuilder {
     self.ended = false;
   }
 
+  /// R`dest` = R`a` × R`b`; NULL if either is. A product that does
+  /// not fit 64 bits fails the program (854).
+  pub fn multiply(&mut self, dest: u32, a: u32, b: u32) {
+    self.math(MathOp::Multiply, dest, a, b);
+  }
+
+  /// R`dest` = R`src` × `value`, in one instruction; NULL if R`src`
+  /// is.
+  pub fn multiply_integer(&mut self, dest: u32, src: u32, value: u16) {
+    self.math_integer(MathOp::Multiply, dest, src, value);
+  }
+
+  /// R`dest` = R`a` ÷ R`b`, what is over dropped; NULL if either is.
+  /// A divisor of 0 fails the program (887).
+  pub fn divide(&mut self, dest: u32, a: u32, b: u32) {
+    self.math(MathOp::Divide, dest, a, b);
+  }
+
+  /// R`dest` = R`src` ÷ `value`, in one instruction; NULL if R`src`
+  /// is. `value` is not 0.
+  pub fn divide_integer(&mut self, dest: u32, src: u32, value: u16) {
+    self.math_integer(MathOp::Divide, dest, src, value);
+  }
+
+  /// R`dest` = what is over of R`a` ÷ R`b`, with R`a`'s sign; NULL if
+  /// either is. A divisor of 0 fails the program (887).
+  pub fn remainder(&mut self, dest: u32, a: u32, b: u32) {
+    self.math(MathOp::Remainder, dest, a, b);
+  }
+
+  /// R`dest` = what is over of R`src` ÷ `value`, in one instruction;
+  /// NULL if R`src` is. `value` is not 0.
+  pub fn remainder_integer(&mut self, dest: u32, src: u32, value: u16) {
+    self.math_integer(MathOp::Remainder, dest, src, value);
+  }
+
+  fn math(&mut self, op: MathOp, dest: u32, a: u32, b: u32) {
+    if !self.check_reg(dest) || !self.check_reg(a) || !self.check_reg(b) {
+      return;
+    }
+    self.w.math(op, dest, a, b);
+    self.ended = false;
+  }
+
+  fn math_integer(&mut self, op: MathOp, dest: u32, src: u32, value: u16) {
+    if !self.check_reg(dest) || !self.check_reg(src) {
+      return;
+    }
+    if op.divides() && value == 0 {
+      self.fail(err::IC_ERROR_BAD_PROGRAM);
+      return;
+    }
+    self.w.math_imm(op, dest, src, value);
+    self.ended = false;
+  }
+
   /// R`dest` = R`a` AND R`b`, bit by bit; NULL if either is.
   pub fn bit_and(&mut self, dest: u32, a: u32, b: u32) {
     self.bits(BitOp::And, dest, a, b);
@@ -394,6 +453,51 @@ impl InstructionBuilder {
       None => return,
     };
     self.w.jump_if_null(reg, to);
+    self.ended = false;
+  }
+
+  /// Jump to `to` if `column`, one of characters or of bytes, matches
+  /// `pattern` as SQL's LIKE has it, else go on; a NULL column goes
+  /// on. In the pattern `%` stands for any characters, `_` for one,
+  /// and `\` before either for itself; it is in the column's
+  /// character set and is not empty.
+  pub fn jump_if_like(&mut self, column: u32, pattern: &[u8], to: Label) {
+    self.like(ColumnCmp::Like, column, pattern, to);
+  }
+
+  /// Jump to `to` if `column` does not match `pattern`, else go on; a
+  /// NULL column goes on, as one that matches does.
+  pub fn jump_if_not_like(&mut self, column: u32, pattern: &[u8], to: Label) {
+    self.like(ColumnCmp::NotLike, column, pattern, to);
+  }
+
+  fn like(&mut self, cmp: ColumnCmp, column: u32, pattern: &[u8], to: Label) {
+    let on_disk = match self.table.field(column) {
+      Some(attr) if program::is_matched(attr) => {
+        attr.storage_kind == table_props::IC_STORAGE_DISK
+      }
+      Some(_) => {
+        self.fail(err::IC_ERROR_NOT_SUPPORTED);
+        return;
+      }
+      None => {
+        self.fail(err::IC_ERROR_NO_SUCH_FIELD);
+        return;
+      }
+    };
+    // A value of no bytes is a NULL to the data node.
+    if pattern.is_empty() {
+      self.fail(err::IC_ERROR_BAD_PROGRAM);
+      return;
+    }
+    let to = match self.check_jump(to) {
+      Some(to) => to,
+      None => return,
+    };
+    self.uses_disk |= on_disk;
+    self
+      .w
+      .test_column_value(cmp, NullRule::GoOn, column, pattern, to);
     self.ended = false;
   }
 
@@ -760,6 +864,138 @@ mod tests {
     assert_eq!(
       refused(|b| {
         b.bit_xor(0, 8, 0);
+        b.accept();
+      }),
+      err::IC_ERROR_BAD_PROGRAM
+    );
+  }
+
+  #[test]
+  fn each_instruction_of_arithmetic_does_what_it_says_on_the_model() {
+    // w = the instruction's result of val and n, or of val and 7.
+    type Write = fn(&mut InstructionBuilder);
+    let run = |write: Write, val: i64, n: i64| {
+      let mut b = InstructionBuilder::new(&test_table());
+      b.read_column(0, VAL);
+      b.read_column(1, N);
+      write(&mut b);
+      b.write_column(W, 2);
+      b.accept();
+      let p = b.finish().expect("finish");
+      let row = [Some(1), Some(val), None, None, None, Some(n), None];
+      run_model_code(p.words(), &row, &[0i64; 16]).map(|(_, w)| w[0].1)
+    };
+    assert_eq!(run(|b| b.multiply(2, 0, 1), 6, -7), Ok(Some(-42)));
+    assert_eq!(run(|b| b.divide(2, 0, 1), 45, 7), Ok(Some(6)));
+    assert_eq!(run(|b| b.remainder(2, 0, 1), 45, 7), Ok(Some(3)));
+    // What is over is dropped, and has the sign of what is divided.
+    assert_eq!(run(|b| b.divide(2, 0, 1), -45, 7), Ok(Some(-6)));
+    assert_eq!(run(|b| b.remainder(2, 0, 1), -45, 7), Ok(Some(-3)));
+    assert_eq!(run(|b| b.remainder(2, 0, 1), 45, -7), Ok(Some(3)));
+    assert_eq!(run(|b| b.multiply_integer(2, 0, 7), 6, 0), Ok(Some(42)));
+    assert_eq!(run(|b| b.divide_integer(2, 0, 7), 45, 0), Ok(Some(6)));
+    assert_eq!(run(|b| b.remainder_integer(2, 0, 7), 45, 0), Ok(Some(3)));
+    // A divisor of 0 and a result beyond 64 bits are the data node's
+    // errors; a divisor of 0 in the instruction, the finish's.
+    assert_eq!(run(|b| b.divide(2, 0, 1), 1, 0), Err("887".to_string()));
+    assert_eq!(run(|b| b.remainder(2, 0, 1), 1, 0), Err("887".to_string()));
+    assert_eq!(
+      run(|b| b.multiply(2, 0, 1), i64::MAX, 2),
+      Err("854".to_string())
+    );
+    assert_eq!(
+      run(|b| b.divide(2, 0, 1), i64::MIN, -1),
+      Err("854".to_string())
+    );
+    assert_eq!(
+      refused(|b| {
+        b.divide_integer(0, 0, 0);
+        b.accept();
+      }),
+      err::IC_ERROR_BAD_PROGRAM
+    );
+    assert_eq!(
+      refused(|b| {
+        b.remainder_integer(0, 0, 0);
+        b.accept();
+      }),
+      err::IC_ERROR_BAD_PROGRAM
+    );
+    assert_eq!(
+      refused(|b| {
+        b.multiply(0, 8, 0);
+        b.accept();
+      }),
+      err::IC_ERROR_BAD_PROGRAM
+    );
+  }
+
+  #[test]
+  fn a_like_is_a_column_test_that_goes_on_at_a_null() {
+    // Accept a name like 'r1%', refuse one not like 'r_', and refuse
+    // what is left, a NULL name or one like 'r_', with a code.
+    let mut b = InstructionBuilder::new(&test_table());
+    let hit = b.label();
+    let miss = b.label();
+    b.jump_if_like(NAME, b"r1%", hit);
+    b.jump_if_not_like(NAME, b"r_", miss);
+    b.refuse_with(6003);
+    b.place(hit);
+    b.accept();
+    b.place(miss);
+    b.refuse();
+    let p = b.finish().expect("finish");
+    assert_eq!(
+      p.words()[..8],
+      [
+        0x0007_60D7, // if name LIKE the 3 bytes after, on 7 words
+        0x0002_0003,
+        0x0025_3172,
+        0x0005_70D7, // if name NOT LIKE the 2 bytes after, on 5 words
+        0x0002_0002,
+        0x0000_5F72,
+        0x1773_0013,
+        0x12,
+      ]
+    );
+    assert!(p.own_codes());
+    assert!(!p.writes());
+    assert!(!p.uses_disk());
+    // A column on disk makes the program one that reads the disk.
+    for (column, disk) in [(NAME, true), (VAL, false)] {
+      let mut b = InstructionBuilder::new(&test_table_with_disk(column));
+      let hit = b.label();
+      b.jump_if_not_like(NAME, b"r1%", hit);
+      b.refuse();
+      b.place(hit);
+      b.accept();
+      let p = b.finish().expect("finish");
+      assert_eq!(p.uses_disk(), disk);
+    }
+    // A column of integers, one the table has not, and no pattern.
+    assert_eq!(
+      refused(|b| {
+        let to = b.label();
+        b.jump_if_like(VAL, b"1%", to);
+        b.place(to);
+        b.accept();
+      }),
+      err::IC_ERROR_NOT_SUPPORTED
+    );
+    assert_eq!(
+      refused(|b| {
+        let to = b.label();
+        b.jump_if_not_like(99, b"1%", to);
+        b.place(to);
+        b.accept();
+      }),
+      err::IC_ERROR_NO_SUCH_FIELD
+    );
+    assert_eq!(
+      refused(|b| {
+        let to = b.label();
+        b.jump_if_like(NAME, b"", to);
+        b.place(to);
         b.accept();
       }),
       err::IC_ERROR_BAD_PROGRAM

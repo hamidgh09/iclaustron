@@ -13270,6 +13270,742 @@ fn bits_a_loop_counts_the_bits_set() {
   assert_eq!(bits_w(1), Some(!(((moved | 0x100) ^ 0x101) << 3)));
 }
 
+// ---- Products, divisions and what is over (phase 11.8) ----
+
+/// What the data node says of a result that does not fit 64 bits.
+const IC_IT_MATH_OVERFLOW: i32 = 854;
+/// What the data node says of a divisor of 0.
+const IC_IT_MATH_ZERO: i32 = 887;
+
+/// Make and fill the `math_api` table: (id, val, n, w, big, wide).
+fn fill_math() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.math_api;
+     CREATE TABLE {db}.math_api (
+       id INT NOT NULL PRIMARY KEY,
+       val INT, n INT NOT NULL, w BIGINT, big BIGINT UNSIGNED,
+       wide BIGINT
+     ) ENGINE=NDB;
+     INSERT INTO {db}.math_api VALUES
+       (1, 45, 7, 0, 18446744073709551615, 1),
+       (2, -45, 7, 0, 3, 1), (3, NULL, 1, 0, NULL, NULL),
+       (4, 40, 0, 0, 5, 1),
+       (5, 1, -1, 0, 1, -9223372036854775808);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Row `id`'s w, `None` for NULL.
+fn math_w(id: i64) -> Option<i64> {
+  let text = mysql(&format!(
+    "SELECT IFNULL(w, 'NULL') FROM {}.math_api WHERE id = {}",
+    IC_IT_DB, id
+  ))
+  .expect("w");
+  match text.trim() {
+    "NULL" => None,
+    number => Some(number.parse().expect("a number")),
+  }
+}
+
+#[test]
+fn math_values_of_a_program_are_what_the_data_node_makes_of_them() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_math().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "math_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let n = t.def.field_id("n").expect("n");
+  let w = t.def.field_id("w").expect("w");
+  let big = t.def.field_id("big").expect("big");
+  let wide = t.def.field_id("wide").expect("wide");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  // Set `program`, update row `id` by it, and say how it went.
+  let mut update = |program: &Arc<Program>, id: i64, input: Option<i64>| {
+    let query = conn.query_mut(guarded).expect("the query");
+    query.set_program(Some(program)).expect("the program");
+    if let Some(input) = input {
+      query.set_input(0, input).expect("the input");
+    }
+    loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default)
+  };
+
+  // w = val with n, for each: rows 1 and 2 are (45, 7) and (-45, 7),
+  // and row 3 has a NULL val, which makes w NULL. What is over of a
+  // division is dropped, and has the sign of what was divided.
+  type Make = fn(&mut ProgramBuilder, Value, Value) -> Value;
+  type Expect = fn(i64, i64) -> i64;
+  let cases: [(&str, Make, Expect); 4] = [
+    ("multiply", |b, x, y| b.multiply(x, y), |x, y| x * y),
+    ("divide", |b, x, y| b.divide(x, y), |x, y| x / y),
+    ("remainder", |b, x, y| b.remainder(x, y), |x, y| x % y),
+    // With integers: those that fit stand in the instructions
+    // themselves, on either side of a product; -3 goes by a register.
+    (
+      "integers",
+      |b, x, _| {
+        let hundred = b.integer(100);
+        let seven = b.integer(7);
+        let thousand = b.integer(1000);
+        let minus = b.integer(-3);
+        let product = b.multiply(hundred, x);
+        let share = b.divide(product, seven);
+        let over = b.remainder(share, thousand);
+        b.multiply(over, minus)
+      },
+      |x, _| (100 * x / 7 % 1000) * -3,
+    ),
+  ];
+  for (name, make, expect) in cases {
+    let mut b = ProgramBuilder::new(&t.def);
+    let x = b.column(val);
+    let y = b.column(n);
+    let value = make(&mut b, x, y);
+    b.assign(w, value);
+    let program = b.finish(None).expect("the program");
+    for (id, x, y) in [(1i64, 45i64, 7i64), (2, -45, 7)] {
+      let (state, qe, te) = update(&program, id, None);
+      assert_eq!(state, CommitState::Committed, "{}: {:?} {:?}", name, qe, te);
+      assert_eq!(
+        math_w(id),
+        Some(expect(x, y)),
+        "{} of {} and {}",
+        name,
+        x,
+        y
+      );
+    }
+    let (state, qe, te) = update(&program, 3, None);
+    assert_eq!(state, CommitState::Committed, "{}: {:?} {:?}", name, qe, te);
+    assert_eq!(math_w(3), None, "{} of NULL", name);
+    mysql(&format!(
+      "UPDATE {}.math_api SET w = 0 WHERE id = 3",
+      IC_IT_DB
+    ))
+    .expect("w back");
+  }
+
+  // A value of an unsigned column is unsigned: row 1's big is the
+  // greatest of 64 bits, and halved it is the greatest signed one,
+  // where a signed -1 halved would be 0.
+  let unsigned = |make: Make| {
+    let mut b = ProgramBuilder::new(&t.def);
+    let x = b.column(big);
+    let y = b.column(val);
+    let value = make(&mut b, x, y);
+    b.assign(w, value);
+    b.finish(None).expect("the program")
+  };
+  let halved = unsigned(|b, x, _| {
+    let two = b.integer(2);
+    b.divide(x, two)
+  });
+  let (state, qe, te) = update(&halved, 1, None);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(math_w(1), Some(i64::MAX));
+  let over = unsigned(|b, x, _| {
+    let thousand = b.integer(1000);
+    b.remainder(x, thousand)
+  });
+  let (state, qe, te) = update(&over, 1, None);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(math_w(1), Some((u64::MAX % 1000) as i64));
+  // An unsigned value with a signed one below 0 gives a signed result:
+  // row 2's big is 3 and its val -45.
+  let mixed: [(Make, i64); 3] = [
+    (|b, x, y| b.multiply(x, y), -135),
+    (|b, x, y| b.divide(y, x), -15),
+    (|b, x, y| b.remainder(y, x), 0),
+  ];
+  for (make, expect) in mixed {
+    let (state, qe, te) = update(&unsigned(make), 2, None);
+    assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+    assert_eq!(math_w(2), Some(expect));
+  }
+
+  // What does not fit 64 bits fails the operation: the greatest
+  // unsigned value doubled, and the least signed one divided by -1,
+  // which is row 5's wide and n.
+  let doubled = unsigned(|b, x, _| {
+    let two = b.integer(2);
+    b.multiply(x, two)
+  });
+  let (state, qe, te) = update(&doubled, 1, None);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(IC_IT_MATH_OVERFLOW, qe, te), "{:?} {:?}", qe, te);
+  for divides in [true, false] {
+    let mut b = ProgramBuilder::new(&t.def);
+    let x = b.column(wide);
+    let y = b.column(n);
+    let value = if divides {
+      b.divide(x, y)
+    } else {
+      b.remainder(x, y)
+    };
+    b.assign(w, value);
+    let program = b.finish(None).expect("the program");
+    let (state, qe, te) = update(&program, 5, None);
+    assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+    assert!(loop_said(IC_IT_MATH_OVERFLOW, qe, te), "{:?} {:?}", qe, te);
+    assert_eq!(math_w(5), Some(0));
+
+    // Row 4's n is 0, which is no divisor: the operation fails.
+    let mut b = ProgramBuilder::new(&t.def);
+    let x = b.column(val);
+    let y = b.column(n);
+    let value = if divides {
+      b.divide(x, y)
+    } else {
+      b.remainder(x, y)
+    };
+    b.assign(w, value);
+    let program = b.finish(None).expect("the program");
+    let (state, qe, te) = update(&program, 4, None);
+    assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+    assert!(loop_said(IC_IT_MATH_ZERO, qe, te), "{:?} {:?}", qe, te);
+    assert_eq!(math_w(4), Some(0));
+  }
+
+  // A sum that does not fit fails the same way: row 5's wide is the
+  // least signed value, and 1 less is none.
+  let mut b = ProgramBuilder::new(&t.def);
+  let x = b.column(wide);
+  let one = b.integer(1);
+  let less = b.subtract(x, one);
+  b.assign(w, less);
+  let program = b.finish(None).expect("the program");
+  let (state, qe, te) = update(&program, 5, None);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(IC_IT_MATH_OVERFLOW, qe, te), "{:?} {:?}", qe, te);
+
+  // By two registers too: row 5's wide and itself.
+  let mut b = ProgramBuilder::new(&t.def);
+  let x = b.column(wide);
+  let sum = b.add(x, x);
+  b.assign(w, sum);
+  let program = b.finish(None).expect("the program");
+  let (state, qe, te) = update(&program, 5, None);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(IC_IT_MATH_OVERFLOW, qe, te), "{:?} {:?}", qe, te);
+
+  // And with the integer in the instruction: the least signed value
+  // less 1 and doubled, the greatest unsigned one and 1, each of
+  // which does not fit; and a divisor of 0 from a register, row 4's n.
+  type Step = fn(&mut InstructionBuilder);
+  let steps: [(u32, i64, Step, i32); 5] = [
+    (
+      wide,
+      5,
+      |b| b.subtract_integer(0, 0, 1),
+      IC_IT_MATH_OVERFLOW,
+    ),
+    (
+      wide,
+      5,
+      |b| b.multiply_integer(0, 0, 2),
+      IC_IT_MATH_OVERFLOW,
+    ),
+    (big, 1, |b| b.add_integer(0, 0, 1), IC_IT_MATH_OVERFLOW),
+    (big, 1, |b| b.multiply_integer(0, 0, 3), IC_IT_MATH_OVERFLOW),
+    (n, 4, |b| b.remainder(0, 0, 0), IC_IT_MATH_ZERO),
+  ];
+  for (column, id, step, said) in steps {
+    let mut b = InstructionBuilder::new(&t.def);
+    b.read_column(0, column);
+    step(&mut b);
+    b.write_column(w, 0);
+    b.accept();
+    let program = b.finish().expect("the program");
+    let (state, qe, te) = update(&program, id, None);
+    assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+    assert!(loop_said(said, qe, te), "row {}: {:?} {:?}", id, qe, te);
+  }
+
+  // A division whose answer is known without it is made all the same:
+  // 6 divided by input 0 is never NULL, and a divisor of 0 still fails
+  // the operation, where 3 lets the update through.
+  let mut b = ProgramBuilder::new(&t.def);
+  let six = b.integer(6);
+  let by = b.input(0);
+  let share = b.divide(six, by);
+  let top = b.is_not_null(share);
+  let seven = b.integer(7);
+  b.assign(w, seven);
+  let program = b.finish(Some(top)).expect("the program");
+  let (state, qe, te) = update(&program, 4, Some(0));
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(IC_IT_MATH_ZERO, qe, te), "{:?} {:?}", qe, te);
+  assert_eq!(math_w(4), Some(0));
+  let (state, qe, te) = update(&program, 4, Some(3));
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(math_w(4), Some(7));
+
+  // An operation that ignores errors fails with the same codes, and
+  // its transaction commits with the row as it was: a divisor of 0 on
+  // row 4, and what does not fit on row 5.
+  for (id, divisor, said) in
+    [(4i64, n, IC_IT_MATH_ZERO), (5, n, IC_IT_MATH_OVERFLOW)]
+  {
+    let mut b = ProgramBuilder::new(&t.def);
+    let x = b.column(wide);
+    let y = b.column(divisor);
+    let share = b.divide(x, y);
+    b.assign(w, share);
+    let program = b.finish(None).expect("the program");
+    let before = math_w(id);
+    let query = conn.query_mut(guarded).expect("the query");
+    query.set_program(Some(&program)).expect("the program");
+    let (state, qe, te) = loop_update(
+      &mut conn,
+      &t,
+      &key_rec,
+      guarded,
+      id,
+      AbortOption::IgnoreError,
+    );
+    assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+    assert_eq!(qe.map(|e| e.code), Some(said), "row {}", id);
+    assert_eq!(math_w(id), before, "row {}", id);
+  }
+
+  // A scan's filter: the rows whose val input 0 divides. Row 3's NULL
+  // val is no such row, and a divisor of 0 ends the scan.
+  let mut b = ProgramBuilder::new(&t.def);
+  let x = b.column(val);
+  let by = b.input(0);
+  let over = b.remainder(x, by);
+  let zero = b.integer(0);
+  let top = b.compare(Cmp::Eq, over, zero);
+  let filter = b.finish(Some(top)).expect("the filter");
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .set_scan_program(scan, Some(&filter))
+    .expect("the filter");
+  let args = ScanArgs::default();
+  for (by, expect) in [
+    (5i64, vec![1i64, 2, 4]),
+    (8, vec![4]),
+    (1, vec![1, 2, 4, 5]),
+    (7, vec![]),
+  ] {
+    conn.set_scan_input(scan, 0, by).expect("the divisor");
+    let (mut ids, _, error) = scan_ids(&mut conn, &t, scan, &args);
+    ids.sort_unstable();
+    assert!(error.is_none(), "{:?}", error);
+    assert_eq!(ids, expect, "divided by {}", by);
+  }
+  conn.set_scan_input(scan, 0, 0).expect("the divisor");
+  let (_, _, error) = scan_ids(&mut conn, &t, scan, &args);
+  assert_eq!(error.map(|e| e.code), Some(IC_IT_MATH_ZERO));
+  conn.free_scan(scan).expect("free the scan");
+}
+
+#[test]
+fn math_a_loop_adds_the_digits() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_math().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "math_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let n = t.def.field_id("n").expect("n");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+
+  // w = the sum of val's digits, times n: the last digit is what is
+  // over of val ÷ 10, and val ÷ 10 is the rest, until nothing is left.
+  // A NULL val is refused with a code of the application's own.
+  let mut b = InstructionBuilder::new(&t.def);
+  let again = b.label();
+  let done = b.label();
+  let no = b.label();
+  b.read_column(0, val);
+  b.jump_if_null(0, no);
+  b.set_integer(1, 0);
+  b.set_integer(2, 0);
+  b.place(again);
+  b.jump_if(Cmp::Eq, 0, 1, done);
+  b.remainder_integer(3, 0, 10);
+  b.add(2, 2, 3);
+  b.divide_integer(0, 0, 10);
+  b.jump(again);
+  b.place(done);
+  b.read_column(4, n);
+  b.multiply(2, 2, 4);
+  b.write_column(w, 2);
+  b.accept();
+  b.place(no);
+  b.refuse_with(6077);
+  let program = b.finish().expect("the program");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  // 45 has 4 + 5, and -45 has -4 and -5; row 4's n is 0.
+  for (id, sum) in [(1i64, 63i64), (2, -63), (4, 0), (5, -1)] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+    assert_eq!(math_w(id), Some(sum), "row {}", id);
+  }
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 3, AbortOption::Default);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(6077, qe, te), "{:?} {:?}", qe, te);
+
+  // Every instruction on registers: w = ((val × n) ÷ 4) with what is
+  // over of val ÷ n added, times 3, ÷ 2, and what is over of that ÷
+  // 100. For row 1, 45 and 7.
+  let mut b = InstructionBuilder::new(&t.def);
+  b.read_column(0, val);
+  b.read_column(1, n);
+  b.multiply(2, 0, 1);
+  b.set_integer(3, 4);
+  b.divide(2, 2, 3);
+  b.remainder(3, 0, 1);
+  b.add(2, 2, 3);
+  b.multiply_integer(2, 2, 3);
+  b.divide_integer(2, 2, 2);
+  b.remainder_integer(2, 2, 100);
+  b.write_column(w, 2);
+  b.accept();
+  let program = b.finish().expect("the program");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 1, AbortOption::Default);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(math_w(1), Some((45 * 7 / 4 + 45 % 7) * 3 / 2 % 100));
+
+  // A divisor of 0 in a register fails the operation: row 4's n.
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 4, AbortOption::Default);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(IC_IT_MATH_ZERO, qe, te), "{:?} {:?}", qe, te);
+}
+
+// ---- LIKE and NOT LIKE (phase 11.9) ----
+
+/// Make and fill the `like_api` table: (id, name, code, bin, note, w,
+/// dflt, fix, wide, lat). Row 3 is all NULLs and row 6 all empty.
+fn fill_like() -> Option<()> {
+  mysql(&format!(
+    r"SET NAMES utf8mb4;
+     CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.like_api;
+     CREATE TABLE {db}.like_api (
+       id INT NOT NULL PRIMARY KEY,
+       name VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,
+       code CHAR(6) CHARACTER SET latin1 COLLATE latin1_swedish_ci,
+       bin VARBINARY(20),
+       note VARCHAR(300) CHARACTER SET latin1 COLLATE latin1_bin,
+       w INT,
+       dflt VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci,
+       fix BINARY(4),
+       wide VARBINARY(300),
+       lat VARCHAR(10) CHARACTER SET latin1 COLLATE latin1_swedish_ci
+     ) ENGINE=NDB;
+     INSERT INTO {db}.like_api VALUES
+       (1, 'r1 alpha', 'abc', 'Abc', 'Hello World', 0,
+        'r1 alpha', 'ab', 'Abc', 'smör'),
+       (2, 'R12', 'abd', 'abc', 'hello', 0, 'R12', 'abcd', 'abc', 'smor'),
+       (3, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL),
+       (4, 'r2', 'x', 'a%c', '100% sure', 0, 'r2', 'x', 'a%c', 'x\\'),
+       (5, 'smörgås', 'a_c', 'a\\c', 'under_score', 0,
+        'smörgås', 'a_', 'a\\c', 'SMÖR'),
+       (6, '', '', '', '', 0, '', '', '', '');",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Row `id`'s w.
+fn like_w(id: i64) -> i64 {
+  count_of(&format!(
+    "SELECT w FROM {}.like_api WHERE id = {}",
+    IC_IT_DB, id
+  ))
+}
+
+/// The ids MySQL finds with `column` LIKE `pattern`, or NOT LIKE.
+fn like_sql(column: &str, pattern: &str, not: bool) -> Vec<i64> {
+  let text = mysql(&format!(
+    "SET NAMES utf8mb4;
+     SELECT id FROM {}.like_api WHERE {} {} '{}' ORDER BY id",
+    IC_IT_DB,
+    column,
+    if not { "NOT LIKE" } else { "LIKE" },
+    pattern.replace('\\', "\\\\")
+  ))
+  .expect("the ids");
+  text
+    .split_whitespace()
+    .map(|id| id.parse().expect("an id"))
+    .collect()
+}
+
+#[test]
+fn like_a_scan_finds_the_rows_mysql_finds() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_like().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "like_api");
+  let args = ScanArgs::default();
+  // The rows whose column is not NULL.
+  let all: [i64; 5] = [1, 2, 4, 5, 6];
+
+  // Each pattern with the rows it matches. NOT LIKE finds the others
+  // but row 3, whose NULLs neither finds.
+  let cases: [(&str, &str, &[i64]); 35] = [
+    // VARCHAR, a collation that takes r for R and o for ö.
+    ("name", "r1%", &[1, 2]),
+    ("name", "r_", &[4]),
+    ("name", "%", &[1, 2, 4, 5, 6]),
+    ("name", "_", &[]),
+    ("name", "%A", &[1]),
+    // One _ for one character, of two bytes too.
+    ("name", "sm_rg_s", &[5]),
+    ("name", "SMORGAS", &[5]),
+    // CHAR: the spaces a value is filled with are no part of it.
+    ("code", "abc", &[1]),
+    ("code", "ab_", &[1, 2]),
+    ("code", "a_c", &[1, 5]),
+    ("code", "a\\_c", &[5]),
+    ("code", "abc   ", &[]),
+    // VARBINARY: bytes, so A is not a.
+    ("bin", "abc", &[2]),
+    ("bin", "a%c", &[2, 4, 5]),
+    ("bin", "a\\%c", &[4]),
+    ("bin", "a\\\\c", &[5]),
+    // VARCHAR(300), two length bytes, a collation of bytes.
+    ("note", "%o%", &[1, 2, 5]),
+    ("note", "H%", &[1]),
+    ("note", "100\\% %", &[4]),
+    ("note", "%\\_%", &[5]),
+    // The collation a table has when none is named.
+    ("dflt", "r1%", &[1, 2]),
+    ("dflt", "R_", &[4]),
+    ("dflt", "%", &[1, 2, 4, 5, 6]),
+    ("dflt", "sm_rg_s", &[5]),
+    ("dflt", "SMORGAS", &[5]),
+    // BINARY: filled with zero bytes, which are part of its value.
+    ("fix", "ab%", &[1, 2]),
+    ("fix", "abcd", &[2]),
+    ("fix", "ab", &[]),
+    ("fix", "a\\_%", &[5]),
+    ("fix", "____", &[1, 2, 4, 5, 6]),
+    // VARBINARY(300), two length bytes.
+    ("wide", "a%c", &[2, 4, 5]),
+    ("wide", "A__", &[1]),
+    // A pattern in latin1, whose ö is one byte and no o; and one that
+    // ends in the escape character, which then stands for itself.
+    ("lat", "sm\u{f6}r", &[1, 5]),
+    ("lat", "sm_r", &[1, 2, 5]),
+    ("lat", "x\\", &[4]),
+  ];
+  for (column, pattern, expect) in cases {
+    let id = t.def.field_id(column).expect("the column");
+    // The pattern as the column's character set has it.
+    let wire: Vec<u8> = if column == "lat" {
+      pattern.chars().map(|c| c as u8).collect()
+    } else {
+      pattern.as_bytes().to_vec()
+    };
+    let others: Vec<i64> = all
+      .iter()
+      .copied()
+      .filter(|id| !expect.contains(id))
+      .collect();
+    assert_eq!(like_sql(column, pattern, false), expect, "{}", pattern);
+    assert_eq!(like_sql(column, pattern, true), others, "{}", pattern);
+    for not in [false, true] {
+      let wanted = if not { &others[..] } else { expect };
+      // As a condition.
+      let mut b = ProgramBuilder::new(&t.def);
+      let c = b.column(id);
+      let top = if not {
+        b.not_like(c, &wire)
+      } else {
+        b.like(c, &wire)
+      };
+      let filter = b.finish(Some(top)).expect("the filter");
+      let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+      conn
+        .set_scan_program(scan, Some(&filter))
+        .expect("the filter");
+      let (mut ids, _, error) = scan_ids(&mut conn, &t, scan, &args);
+      ids.sort_unstable();
+      assert!(error.is_none(), "{:?}", error);
+      assert_eq!(ids, wanted, "{} {} not {}", column, pattern, not);
+      conn.free_scan(scan).expect("free the scan");
+      // As an instruction that jumps to the ACCEPT.
+      let mut b = InstructionBuilder::new(&t.def);
+      let yes = b.label();
+      if not {
+        b.jump_if_not_like(id, &wire, yes);
+      } else {
+        b.jump_if_like(id, &wire, yes);
+      }
+      b.refuse();
+      b.place(yes);
+      b.accept();
+      let filter = b.finish().expect("the filter");
+      let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+      conn
+        .set_scan_program(scan, Some(&filter))
+        .expect("the filter");
+      let (mut ids, _, error) = scan_ids(&mut conn, &t, scan, &args);
+      ids.sort_unstable();
+      assert!(error.is_none(), "{:?}", error);
+      assert_eq!(ids, wanted, "{} {} not {}", column, pattern, not);
+      conn.free_scan(scan).expect("free the scan");
+    }
+  }
+
+  // With other terms: name LIKE 'r%' AND code NOT LIKE 'x%' is rows 1
+  // and 2; with OR name IS NULL, row 3 too; and NOT of the AND is
+  // rows 4, 5 and 6, row 3's being unknown.
+  let name = t.def.field_id("name").expect("name");
+  let code = t.def.field_id("code").expect("code");
+  type Make = fn(&mut ProgramBuilder, Cond, Value) -> Cond;
+  let shapes: [(Make, &[i64]); 3] = [
+    (|_, both, _| both, &[1, 2]),
+    (
+      |b, both, n| {
+        let none = b.is_null(n);
+        b.or(both, none)
+      },
+      &[1, 2, 3],
+    ),
+    (|b, both, _| b.not(both), &[4, 5, 6]),
+  ];
+  for (make, expect) in shapes {
+    let mut b = ProgramBuilder::new(&t.def);
+    let n = b.column(name);
+    let c = b.column(code);
+    let x = b.like(n, b"r%");
+    let y = b.not_like(c, b"x%");
+    let both = b.and(x, y);
+    let top = make(&mut b, both, n);
+    let filter = b.finish(Some(top)).expect("the filter");
+    let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+    conn
+      .set_scan_program(scan, Some(&filter))
+      .expect("the filter");
+    let (mut ids, _, error) = scan_ids(&mut conn, &t, scan, &args);
+    ids.sort_unstable();
+    assert!(error.is_none(), "{:?}", error);
+    assert_eq!(ids, expect);
+    conn.free_scan(scan).expect("free the scan");
+  }
+}
+
+#[test]
+fn like_an_update_is_guarded_by_a_pattern() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_like().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "like_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let name = t.def.field_id("name").expect("name");
+  let note = t.def.field_id("note").expect("note");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+
+  // w = 7 where name LIKE 'r1%', and the row is refused with 6005
+  // unless its note has an o: row 1 passes both, row 2's name is
+  // R12 and its note hello, row 4's note has no o, and row 3's NULL
+  // note is no note with one.
+  let mut b = ProgramBuilder::new(&t.def);
+  let n = b.column(name);
+  let text = b.column(note);
+  let has = b.like(text, b"%o%");
+  b.refuse_unless(has, 6005);
+  let top = b.like(n, b"r1%");
+  let seven = b.integer(7);
+  b.assign(w, seven);
+  let program = b.finish(Some(top)).expect("the program");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  for id in [1i64, 2] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+    assert_eq!(like_w(id), 7, "row {}", id);
+  }
+  for id in [3i64, 4] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+    assert!(loop_said(6005, qe, te), "row {}: {:?} {:?}", id, qe, te);
+    assert_eq!(like_w(id), 0, "row {}", id);
+  }
+  // Row 5 has an o and no such name: the condition does not hold.
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 5, AbortOption::Default);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(6000, qe, te), "{:?} {:?}", qe, te);
+
+  // By instructions, each way out with a code of its own: w = 9 for a
+  // name like 'r_', 6012 for one that is not, and 6011 for a NULL,
+  // which neither jump takes.
+  let mut b = InstructionBuilder::new(&t.def);
+  let yes = b.label();
+  let no = b.label();
+  b.jump_if_like(name, b"r_", yes);
+  b.jump_if_not_like(name, b"r_", no);
+  b.refuse_with(6011);
+  b.place(yes);
+  b.set_integer(0, 9);
+  b.write_column(w, 0);
+  b.accept();
+  b.place(no);
+  b.refuse_with(6012);
+  let program = b.finish().expect("the program");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 4, AbortOption::Default);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(like_w(4), 9);
+  for (id, said) in [(1i64, 6012), (3, 6011), (6, 6012)] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+    assert!(loop_said(said, qe, te), "row {}: {:?} {:?}", id, qe, te);
+  }
+}
+
 // ---- AUTO_INCREMENT (phase 9.2a) ----
 
 /// The values of `id` MySQL's inserts by `who` took, at or above `low`

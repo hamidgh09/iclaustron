@@ -103,17 +103,27 @@ pub const IC_INSN_SHIFT_LEFT: u32 = 28;
 /// R3 = R1 shifted right by R2 bits, 0 to 63, the sign kept for a
 /// signed value; NULL if either is.
 pub const IC_INSN_SHIFT_RIGHT: u32 = 29;
+/// R3 = R1 × R2; NULL if either is. A product beyond 64 bits fails
+/// the program with 854. Its number plus 64 multiplies by the field
+/// (see [`MathOp`]).
+pub const IC_INSN_MULTIPLY: u32 = 30;
+/// R3 = R1 ÷ R2, what is over dropped; NULL if either is. A divisor of
+/// 0 fails the program with 887.
+pub const IC_INSN_DIVIDE: u32 = 31;
 /// R3 = R1 AND R2, bit by bit; NULL if either is.
 pub const IC_INSN_BIT_AND: u32 = 32;
 /// R3 = R1 OR R2, bit by bit; NULL if either is.
 pub const IC_INSN_BIT_OR: u32 = 33;
 /// R3 = R1 XOR R2, bit by bit; NULL if either is.
 pub const IC_INSN_BIT_XOR: u32 = 34;
+/// R3 = what is over of R1 ÷ R2, with R1's sign; NULL if either is. A
+/// divisor of 0 fails the program with 887.
+pub const IC_INSN_REMAINDER: u32 = 35;
 /// R3 = R1 with every bit inverted; NULL if R1 is.
 pub const IC_INSN_BIT_NOT: u32 = 36;
 /// What an instruction's number gains when the field stands for its
-/// second register: 28, 29 and 32 to 34 become 92, 93 and 96 to 98, as 7
-/// and 8 become 71 and 72.
+/// second register: 28 to 35 become 92 to 99, as 7 and 8 become 71 and
+/// 72.
 pub const IC_INSN_IMM: u32 = 64;
 /// The most bits a shift shifts by; more fails the program with 891.
 pub const IC_MAX_SHIFT: u32 = 63;
@@ -179,9 +189,11 @@ pub enum ColumnCmp {
   Gt = 4,
   /// The value is greater than or equal to the column.
   Ge = 5,
-  /// The column matches the pattern (later).
+  /// The column matches the value, a pattern sent bare: `%` stands
+  /// for any characters, `_` for one, and `\` before either for
+  /// itself.
   Like = 6,
-  /// The column does not match the pattern (later).
+  /// The column does not match the pattern.
   NotLike = 7,
 }
 
@@ -241,6 +253,28 @@ impl BitOp {
   /// True for the two shifts.
   pub fn is_shift(self) -> bool {
     matches!(self, BitOp::ShiftLeft | BitOp::ShiftRight)
+  }
+}
+
+/// What an instruction of arithmetic does with R1 and R2, or with R1
+/// and the field: its instruction's number. The result is unsigned
+/// where either value is and it is not below 0; one that does not fit
+/// 64 bits fails the program with 854, and a divisor of 0 with 887.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum MathOp {
+  /// R1 × the second.
+  Multiply = IC_INSN_MULTIPLY,
+  /// R1 ÷ the second, what is over dropped.
+  Divide = IC_INSN_DIVIDE,
+  /// What is over of R1 ÷ the second, with R1's sign.
+  Remainder = IC_INSN_REMAINDER,
+}
+
+impl MathOp {
+  /// True for the two that divide.
+  pub fn divides(self) -> bool {
+    matches!(self, MathOp::Divide | MathOp::Remainder)
   }
 }
 
@@ -502,6 +536,22 @@ impl ProgramWriter {
   /// R`dest` = R`src` − `value`.
   pub fn subtract_imm(&mut self, dest: u32, src: u32, value: u16) {
     self.arith_imm(IC_INSN_SUBTRACT_IMM, dest, src, value);
+  }
+
+  /// R`dest` = R`a` `op` R`b`.
+  pub fn math(&mut self, op: MathOp, dest: u32, a: u32, b: u32) {
+    self.check_reg(dest);
+    self.check_reg(a);
+    self.check_reg(b);
+    self.push(insn_word(op as u32) | r1(a) | r2(b) | r3(dest));
+  }
+
+  /// R`dest` = R`src` `op` `value`, unsigned; a divisor is not 0.
+  pub fn math_imm(&mut self, op: MathOp, dest: u32, src: u32, value: u16) {
+    if op.divides() && value == 0 {
+      self.fail(err::IC_ERROR_BAD_PROGRAM);
+    }
+    self.arith_imm(op as u32 + IC_INSN_IMM, dest, src, value);
   }
 
   /// R`dest` = R`a` `op` R`b`.
@@ -1185,6 +1235,44 @@ mod tests {
     assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM);
     w.clear();
     w.bit_not(8, 0);
+    w.accept();
+    let e = w.finish().expect_err("register");
+    assert_eq!(e.code, err::IC_ERROR_CONDITION_TOO_COMPLEX);
+  }
+
+  #[test]
+  fn arithmetic_has_its_result_in_the_third_register() {
+    let mut w = ProgramWriter::new();
+    w.math(MathOp::Multiply, 3, 1, 2);
+    w.math(MathOp::Divide, 0, 7, 6);
+    w.math(MathOp::Remainder, 5, 5, 4);
+    // With the field: 64 more, which sets bit 15.
+    w.math_imm(MathOp::Multiply, 3, 1, 0);
+    w.math_imm(MathOp::Divide, 3, 1, 0xFFFF);
+    w.math_imm(MathOp::Remainder, 2, 2, 10);
+    w.accept();
+    w.finish().expect("finish");
+    assert_eq!(
+      w.words()[..6],
+      [
+        30 | (1 << 6) | (2 << 9) | (3 << 12),
+        31 | (7 << 6) | (6 << 9),
+        35 | (5 << 6) | (4 << 9) | (5 << 12),
+        0x0000_8000 | 30 | (1 << 6) | (3 << 12),
+        0xFFFF_8000 | 31 | (1 << 6) | (3 << 12),
+        0x000A_8000 | 35 | (2 << 6) | (2 << 12),
+      ]
+    );
+    // A divisor of 0 in the field, and a ninth register.
+    for op in [MathOp::Divide, MathOp::Remainder] {
+      w.clear();
+      w.math_imm(op, 0, 0, 0);
+      w.accept();
+      let e = w.finish().expect_err("divisor");
+      assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM);
+    }
+    w.clear();
+    w.math(MathOp::Multiply, 0, 8, 0);
     w.accept();
     let e = w.finish().expect_err("register");
     assert_eq!(e.code, err::IC_ERROR_CONDITION_TOO_COMPLEX);

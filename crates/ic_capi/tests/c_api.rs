@@ -1630,14 +1630,15 @@ fn c_api_index_scans_on_a_connection_and_through_an_executor() {
   }
 }
 
-/// Rows in the `capi_prog` table: id 1 up, val ten times the id, cnt 0.
+/// Rows in the `capi_prog` table: id 1 up, val ten times the id, cnt 0,
+/// tag "tag" and the id.
 const IC_IT_CAPI_PROG_ROWS: i64 = 10;
 
 fn setup_capi_prog_table() -> Option<()> {
   let mut values: Vec<String> = Vec::new();
   let mut id: i64 = 1;
   while id <= IC_IT_CAPI_PROG_ROWS {
-    values.push(format!("({}, {}, 0)", id, id * 10));
+    values.push(format!("({}, {}, 0, 'tag{}')", id, id * 10, id));
     id += 1;
   }
   mysql(&format!(
@@ -1646,7 +1647,8 @@ fn setup_capi_prog_table() -> Option<()> {
      CREATE TABLE {db}.capi_prog (
        id INT NOT NULL PRIMARY KEY,
        val INT,
-       cnt BIGINT UNSIGNED NOT NULL
+       cnt BIGINT UNSIGNED NOT NULL,
+       tag VARCHAR(8)
      ) ENGINE=NDB;
      INSERT INTO {db}.capi_prog VALUES {values};",
     db = IC_IT_DB,
@@ -1738,6 +1740,75 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
     }
     ids.sort();
     assert_eq!(ids, [5, 6, 7, 8, 9, 10], "val above 45");
+
+    // WHERE tag LIKE 'tag1%', as a condition; and WHERE tag NOT LIKE
+    // 'tag1%', by instructions that jump to the ACCEPT.
+    let tag = field(table, "tag");
+    let pattern = b"tag1%";
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, tag);
+    let like =
+      ic_program_like(builder, column, pattern.as_ptr(), pattern.len());
+    assert_ne!(like, IC_PROGRAM_NONE);
+    let mut matched: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish(builder, like, &mut matched);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(
+      ic_program_like(builder, column, std::ptr::null(), 0),
+      IC_PROGRAM_NONE
+    );
+    // No pattern, and a column of integers, fail the finish.
+    let empty = ic_program_not_like(builder, column, pattern.as_ptr(), 0);
+    let ret = ic_program_builder_finish(builder, empty, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    let number = ic_program_column(builder, val);
+    let none =
+      ic_program_not_like(builder, number, pattern.as_ptr(), pattern.len());
+    let ret = ic_program_builder_finish(builder, none, &mut refused);
+    assert_eq!(ret, IC_ERROR_NOT_SUPPORTED);
+    ic_program_builder_free(builder);
+    let mut steps: *mut IcInstructionBuilder = std::ptr::null_mut();
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let yes = ic_instructions_label(steps);
+    let ret = ic_instructions_jump_if_not_like(
+      steps,
+      tag,
+      pattern.as_ptr(),
+      pattern.len(),
+      yes,
+    );
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_refuse(steps), 0);
+    assert_eq!(ic_instructions_place(steps, yes), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut unmatched: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut unmatched);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(
+      ic_instructions_jump_if_like(steps, tag, std::ptr::null(), 0, yes),
+      IC_ERROR_NULL_POINTER
+    );
+    ic_instructions_free(steps);
+    let others: Vec<i64> = (2..=9).collect();
+    for (program, expect) in [(matched, vec![1, 10]), (unmatched, others)] {
+      assert_eq!(ic_apid_conn_set_scan_program(conn, scan, program), 0);
+      assert_eq!(ic_apid_conn_start_scan(conn, scan, &args), 0);
+      let mut ids: Vec<i64> = Vec::new();
+      loop {
+        let ret = ic_apid_conn_next_row(conn, scan, &mut more);
+        assert_eq!(ret, 0, "next row: {}", message(ret));
+        if !more {
+          break;
+        }
+        let row = ic_apid_scan_row(conn, scan, &mut len);
+        ids.push(get(rec, row, len, id).parse().expect("an id"));
+      }
+      ids.sort();
+      assert_eq!(ids, expect, "tag like tag1%");
+    }
+    assert_eq!(ic_apid_conn_set_scan_program(conn, scan, filter), 0);
+    ic_program_free(unmatched);
+    ic_program_free(matched);
 
     // WHERE val < input 0, val = val + 1, on an update of row 3.
     assert_eq!(ic_program_builder_create(table, &mut builder), 0);
@@ -2049,7 +2120,86 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
       ));
       assert_eq!(seen_sql, Some(after.to_string()));
     }
+    // Arithmetic: val = ((val × input 0) ÷ 7) with what is over of
+    // val ÷ 10 added. Row 3's val is 777 now.
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, val);
+    let with = ic_program_input(builder, 0);
+    let product = ic_program_multiply(builder, column, with);
+    let seven = ic_program_integer(builder, 7);
+    let share = ic_program_divide(builder, product, seven);
+    let ten = ic_program_integer(builder, 10);
+    let over = ic_program_remainder(builder, column, ten);
+    let sum = ic_program_add(builder, share, over);
+    assert_ne!(sum, IC_PROGRAM_NONE);
+    assert_eq!(ic_program_assign(builder, val, sum), 0);
+    let mut math: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish_no_condition(builder, &mut math);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(
+      ic_program_multiply(std::ptr::null_mut(), column, with),
+      IC_PROGRAM_NONE
+    );
+    ic_program_builder_free(builder);
+    // A division by an integer of 0 fails the finish.
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, val);
+    let zero = ic_program_integer(builder, 0);
+    let none = ic_program_divide(builder, column, zero);
+    assert_eq!(ic_program_assign(builder, val, none), 0);
+    let ret = ic_program_builder_finish_no_condition(builder, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_program_builder_free(builder);
+    // The same with instructions, on registers: val = (val × 3) ÷ 2,
+    // with what is over of val ÷ input 0 added, and then what is over
+    // of all that ÷ 1000, × input 0, ÷ input 0.
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    assert_eq!(ic_instructions_read_column(steps, 0, val), 0);
+    assert_eq!(ic_instructions_read_input(steps, 1, 0), 0);
+    assert_eq!(ic_instructions_multiply_integer(steps, 2, 0, 3), 0);
+    assert_eq!(ic_instructions_divide_integer(steps, 2, 2, 2), 0);
+    assert_eq!(ic_instructions_remainder(steps, 3, 0, 1), 0);
+    assert_eq!(ic_instructions_add(steps, 2, 2, 3), 0);
+    assert_eq!(ic_instructions_remainder_integer(steps, 2, 2, 1000), 0);
+    assert_eq!(ic_instructions_multiply(steps, 2, 2, 1), 0);
+    assert_eq!(ic_instructions_divide(steps, 2, 2, 1), 0);
+    assert_eq!(ic_instructions_write_column(steps, val, 2), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut math_steps: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut math_steps);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    // A division by 0 in the instruction fails the finish.
+    assert_eq!(ic_instructions_divide_integer(steps, 0, 0, 0), 0);
+    let ret = ic_instructions_finish(steps, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_instructions_free(steps);
+    // 777 × 5 ÷ 7 is 555, and 7 over makes 562; then 562 × 3 ÷ 2 is
+    // 843, and 562 over 9 is 4, which makes 847.
+    for (program, with, after) in [(math, 5, "562"), (math_steps, 9, "847")] {
+      assert_eq!(ic_apid_query_set_program(conn, query, program), 0);
+      assert_eq!(ic_apid_query_set_input(conn, query, 0, with), 0);
+      let hint = ic_apid_conn_hint_for_key(conn, table, key_rec, key, len);
+      let mut trans: IcTransId = 0;
+      assert_eq!(
+        ic_apid_conn_start_transaction(conn, hint, table, &mut trans),
+        0
+      );
+      let ret = ic_apid_conn_write_key(conn, query, trans, &write);
+      assert_eq!(ret, 0, "define: {}", message(ret));
+      assert_eq!(ic_apid_conn_commit_transaction(conn, trans), 0);
+      assert_eq!(finish(conn, trans), IC_COMMIT_STATE_COMMITTED);
+      let mut done: IcQueryId = 0;
+      while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
+      assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+      let seen_sql = mysql(&format!(
+        "SELECT val FROM {}.capi_prog WHERE id = 3",
+        IC_IT_DB
+      ));
+      assert_eq!(seen_sql, Some(after.to_string()));
+    }
     assert_eq!(ic_apid_query_set_program(conn, query, checks), 0);
+    ic_program_free(math_steps);
+    ic_program_free(math);
     ic_program_free(bit_steps);
     ic_program_free(bits);
     ic_program_free(looped);

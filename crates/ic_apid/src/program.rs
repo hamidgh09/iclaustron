@@ -71,6 +71,7 @@ use ic_signals::interp;
 use ic_signals::interp::BitOp;
 use ic_signals::interp::ColumnCmp;
 use ic_signals::interp::Label;
+use ic_signals::interp::MathOp;
 use ic_signals::interp::NullRule;
 use ic_signals::interp::ProgramWriter;
 use ic_signals::interp::RegCmp;
@@ -210,6 +211,7 @@ enum ValueNode {
   Input(u32),
   Add(Value, Value),
   Subtract(Value, Value),
+  Math(MathOp, Value, Value),
   Bits(BitOp, Value, Value),
   BitNot(Value),
 }
@@ -219,6 +221,8 @@ enum CondNode {
   Compare(Cmp, Value, Value),
   IsNull(Value),
   IsNotNull(Value),
+  /// A column and the pattern it is to match, one of the builder's.
+  Like(Value, u32),
   And(Cond, Cond),
   Or(Cond, Cond),
   Not(Cond),
@@ -268,6 +272,8 @@ pub struct ProgramBuilder {
   table: Arc<TableDef>,
   values: Vec<ValueNode>,
   conds: Vec<CondNode>,
+  /// The patterns of the LIKEs.
+  patterns: Vec<Vec<u8>>,
   assignments: Vec<Assignment>,
   checks: Vec<Check>,
   error: Option<IcError>,
@@ -280,6 +286,7 @@ impl ProgramBuilder {
       table: Arc::clone(table),
       values: Vec::new(),
       conds: Vec::new(),
+      patterns: Vec::new(),
       assignments: Vec::new(),
       checks: Vec::new(),
       error: None,
@@ -341,6 +348,31 @@ impl ProgramBuilder {
     self.push_value(ValueNode::Subtract(a, b))
   }
 
+  /// `a × b`, NULL if either is. A product that does not fit 64 bits
+  /// fails the operation (854).
+  pub fn multiply(&mut self, a: Value, b: Value) -> Value {
+    self.push_math(MathOp::Multiply, a, b)
+  }
+
+  /// `a ÷ b`, what is over dropped, NULL if either is. A divisor of 0
+  /// fails the finish where it is an integer, and the operation where
+  /// it is a value (887).
+  pub fn divide(&mut self, a: Value, b: Value) -> Value {
+    self.push_math(MathOp::Divide, a, b)
+  }
+
+  /// What is over of `a ÷ b`, with `a`'s sign, NULL if either is. A
+  /// divisor of 0 fails as [`divide`](Self::divide)'s does.
+  pub fn remainder(&mut self, a: Value, b: Value) -> Value {
+    self.push_math(MathOp::Remainder, a, b)
+  }
+
+  fn push_math(&mut self, op: MathOp, a: Value, b: Value) -> Value {
+    self.check_value(a);
+    self.check_value(b);
+    self.push_value(ValueNode::Math(op, a, b))
+  }
+
   /// `a AND b`, bit by bit, NULL if either is. The bitwise values are
   /// of integers of 64 bits, as the sums are.
   pub fn bit_and(&mut self, a: Value, b: Value) -> Value {
@@ -388,6 +420,26 @@ impl ProgramBuilder {
     self.check_value(a);
     self.check_value(b);
     self.push_cond(CondNode::Compare(cmp, a, b))
+  }
+
+  /// True if `a`, a column of characters or of bytes, matches
+  /// `pattern` as SQL's LIKE has it; unknown if the column is NULL. In
+  /// the pattern `%` stands for any characters, none too, `_` for one,
+  /// and `\` before either, or before itself, for that character. The
+  /// pattern is in the column's character set and is not empty; the
+  /// column's collation says which characters are the same.
+  pub fn like(&mut self, a: Value, pattern: &[u8]) -> Cond {
+    self.check_value(a);
+    self.patterns.push(pattern.to_vec());
+    let pattern = self.patterns.len() as u32 - 1;
+    self.push_cond(CondNode::Like(a, pattern))
+  }
+
+  /// True if `a` does not match `pattern`: `not` of
+  /// [`like`](Self::like), unknown if the column is NULL.
+  pub fn not_like(&mut self, a: Value, pattern: &[u8]) -> Cond {
+    let like = self.like(a, pattern);
+    self.push_cond(CondNode::Not(like))
   }
 
   /// True if `a` is NULL.
@@ -982,6 +1034,7 @@ impl<'a> Compiler<'a> {
       }
       CondNode::IsNull(v) => self.null_test(v, !negated, to, when),
       CondNode::IsNotNull(v) => self.null_test(v, negated, to, when),
+      CondNode::Like(v, pattern) => self.like(v, pattern, negated, to, when),
       _ => Err(IcError::new(err::IC_ERROR_INCONSISTENT_DATA)),
     }
   }
@@ -1048,6 +1101,45 @@ impl<'a> Compiler<'a> {
       }
       _ => self.register_compare(cmp, a, b, to, when),
     }
+  }
+
+  /// A LIKE, or with `negated` a NOT LIKE: one column test, the
+  /// pattern as it stands for its value. A NULL column is unknown, so
+  /// it does not jump where the term is to be true and does where it
+  /// is not.
+  fn like(
+    &mut self,
+    v: Value,
+    pattern: u32,
+    negated: bool,
+    to: Label,
+    when: bool,
+  ) -> Result<(), IcError> {
+    let b = self.b;
+    let column = match b.values[v.0 as usize] {
+      ValueNode::Column(column) => column,
+      _ => return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED)),
+    };
+    if !is_matched(self.attr(column)?) {
+      return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
+    }
+    let pattern = &b.patterns[pattern as usize];
+    // A value of no bytes is a NULL to the data node.
+    if pattern.is_empty() {
+      return Err(IcError::new(err::IC_ERROR_BAD_PROGRAM));
+    }
+    let (cmp, rule) = if when {
+      (negated, NullRule::GoOn)
+    } else {
+      (!negated, NullRule::Jump)
+    };
+    let cmp = if cmp {
+      ColumnCmp::NotLike
+    } else {
+      ColumnCmp::Like
+    };
+    self.w.test_column_value(cmp, rule, column, pattern, to);
+    Ok(())
   }
 
   /// A column test, `cmp` with the value first.
@@ -1172,7 +1264,9 @@ impl<'a> Compiler<'a> {
   }
 
   /// True if working `v` out can fail the program, or the finish: a
-  /// shift, whose count may be no count of bits.
+  /// sum or a product, which may not fit 64 bits, a division, whose
+  /// divisor may be 0, and a shift, whose count may be no count of
+  /// bits.
   fn may_fail(&self, v: Value, depth: u32) -> Result<bool, IcError> {
     if depth > IC_MAX_DEPTH {
       return Err(IcError::new(err::IC_ERROR_CONDITION_TOO_COMPLEX));
@@ -1182,8 +1276,8 @@ impl<'a> Compiler<'a> {
       | ValueNode::Constant { .. }
       | ValueNode::Integer(_)
       | ValueNode::Input(_) => Ok(false),
-      ValueNode::Add(x, y) | ValueNode::Subtract(x, y) => {
-        Ok(self.may_fail(*x, depth + 1)? || self.may_fail(*y, depth + 1)?)
+      ValueNode::Add(..) | ValueNode::Subtract(..) | ValueNode::Math(..) => {
+        Ok(true)
       }
       ValueNode::Bits(op, x, y) => Ok(
         op.is_shift()
@@ -1211,6 +1305,7 @@ impl<'a> Compiler<'a> {
       ValueNode::Integer(_) | ValueNode::Input(_) => Ok(false),
       ValueNode::Add(x, y)
       | ValueNode::Subtract(x, y)
+      | ValueNode::Math(_, x, y)
       | ValueNode::Bits(_, x, y) => Ok(
         self.may_be_null(*x, depth + 1)? || self.may_be_null(*y, depth + 1)?,
       ),
@@ -1256,6 +1351,7 @@ impl<'a> Compiler<'a> {
       }
       ValueNode::Add(x, y) => self.arith(true, *x, *y, reg, depth),
       ValueNode::Subtract(x, y) => self.arith(false, *x, *y, reg, depth),
+      ValueNode::Math(op, x, y) => self.math(*op, *x, *y, reg, depth),
       ValueNode::Bits(op, x, y) => self.bits(*op, *x, *y, reg, depth),
       ValueNode::BitNot(x) => {
         let null = self.eval(*x, reg, depth + 1)?;
@@ -1263,6 +1359,42 @@ impl<'a> Compiler<'a> {
         Ok(null)
       }
     }
+  }
+
+  /// `x op y` into `reg`; an integer that fits the field stands in the
+  /// instruction itself, on either side of a product.
+  fn math(
+    &mut self,
+    op: MathOp,
+    x: Value,
+    y: Value,
+    reg: u32,
+    depth: u32,
+  ) -> Result<bool, IcError> {
+    if let ValueNode::Integer(k) = self.b.values[y.0 as usize] {
+      // A division by an integer that is 0 never works.
+      if op.divides() && k == 0 {
+        return Err(IcError::new(err::IC_ERROR_BAD_PROGRAM));
+      }
+      if (0..=0xFFFF).contains(&k) {
+        let null = self.eval(x, reg, depth + 1)?;
+        self.w.math_imm(op, reg, reg, k as u16);
+        return Ok(null);
+      }
+    }
+    if op == MathOp::Multiply {
+      if let ValueNode::Integer(k) = self.b.values[x.0 as usize] {
+        if (0..=0xFFFF).contains(&k) {
+          let null = self.eval(y, reg, depth + 1)?;
+          self.w.math_imm(op, reg, reg, k as u16);
+          return Ok(null);
+        }
+      }
+    }
+    let x_null = self.eval(x, reg, depth + 1)?;
+    let y_null = self.eval(y, reg + 1, depth + 1)?;
+    self.w.math(op, reg, reg, reg + 1);
+    Ok(x_null || y_null)
   }
 
   /// `x op y` into `reg`; an integer that fits the field stands in the
@@ -1431,6 +1563,20 @@ impl<'a> Compiler<'a> {
 pub(crate) fn is_integer(attr: &ColumnProps) -> bool {
   (table_props::IC_TYPE_TINYINT..=table_props::IC_TYPE_BIGUNSIGNED)
     .contains(&attr.type_code)
+}
+
+/// The columns a LIKE matches: characters and bytes, of a fixed size
+/// or with one or two length bytes.
+pub(crate) fn is_matched(attr: &ColumnProps) -> bool {
+  matches!(
+    attr.type_code,
+    table_props::IC_TYPE_CHAR
+      | table_props::IC_TYPE_VARCHAR
+      | table_props::IC_TYPE_BINARY
+      | table_props::IC_TYPE_VARBINARY
+      | table_props::IC_TYPE_LONGVARCHAR
+      | table_props::IC_TYPE_LONGVARBINARY
+  )
 }
 
 /// The integer columns a register is written to: 32 and 64 bits.
@@ -1781,6 +1927,86 @@ mod tests {
     assert_eq!(
       p.words(),
       [0x0004_1097, 0x0003_0004, 0x2020_3363, 0x12, 0x0272_0013]
+    );
+  }
+
+  #[test]
+  fn a_like_is_mysqls() {
+    // WHERE name LIKE 'r1%' (chapter 05 §9.6): the pattern bare, with
+    // no length byte, and the test the other way round to the REFUSE.
+    let mut f = Fixture::new();
+    let c = f.b.column(NAME);
+    let top = f.b.like(c, b"r1%");
+    let p = f.b.finish(Some(top)).expect("finish");
+    assert_eq!(
+      p.words(),
+      [0x0004_7097, 0x0002_0003, 0x0025_3172, 0x12, 0x0272_0013]
+    );
+    // NOT LIKE refuses what matches; a NULL name is refused by both.
+    let mut f = Fixture::new();
+    let c = f.b.column(NAME);
+    let top = f.b.not_like(c, b"r1%");
+    let p = f.b.finish(Some(top)).expect("finish");
+    assert_eq!(p.words()[0], 0x0004_6097);
+    // In an OR a term jumps to the ACCEPT when it holds, and a NULL
+    // goes on: name LIKE 'a_' OR code NOT LIKE 'c%'.
+    let mut f = Fixture::new();
+    let name = f.b.column(NAME);
+    let code = f.b.column(CODE);
+    let x = f.b.like(name, b"a_");
+    let y = f.b.not_like(code, b"c%");
+    let top = f.b.or(x, y);
+    let p = f.b.finish(Some(top)).expect("finish");
+    assert_eq!(
+      p.words(),
+      [
+        0x0007_60D7, // if name LIKE, to the ACCEPT; a NULL goes on
+        0x0002_0002,
+        0x0000_5F61,
+        0x0004_70D7, // if code NOT LIKE, to the ACCEPT
+        0x0003_0002,
+        0x0000_2563,
+        0x0272_0013,
+        0x12,
+      ]
+    );
+  }
+
+  #[test]
+  fn a_like_is_of_a_column_of_characters_and_a_pattern() {
+    let refused = |make: fn(&mut Fixture) -> Cond| {
+      let mut f = Fixture::new();
+      let top = make(&mut f);
+      f.b.finish(Some(top)).expect_err("refused").code
+    };
+    // An integer column, a value that is no column, and no pattern.
+    assert_eq!(
+      refused(|f| {
+        let c = f.b.column(VAL);
+        f.b.like(c, b"1%")
+      }),
+      err::IC_ERROR_NOT_SUPPORTED
+    );
+    assert_eq!(
+      refused(|f| {
+        let k = f.b.integer(1);
+        f.b.like(k, b"1%")
+      }),
+      err::IC_ERROR_NOT_SUPPORTED
+    );
+    assert_eq!(
+      refused(|f| {
+        let c = f.b.column(NAME);
+        f.b.not_like(c, b"")
+      }),
+      err::IC_ERROR_BAD_PROGRAM
+    );
+    assert_eq!(
+      refused(|f| {
+        let c = f.b.column(NAME);
+        f.b.like(c, &[b'a'; 0x1_0000])
+      }),
+      err::IC_ERROR_VALUE_TOO_LONG
     );
   }
 
@@ -2157,6 +2383,172 @@ mod tests {
   }
 
   #[test]
+  fn arithmetic_is_worked_out_in_registers() {
+    // (val × 3) % n = 1: val into register 0, the 3 in the
+    // instruction, n into register 1.
+    let mut f = Fixture::new();
+    let c = f.b.column(VAL);
+    let three = f.b.integer(3);
+    let product = f.b.multiply(three, c);
+    let n = f.b.column(N);
+    let over = f.b.remainder(product, n);
+    let one = f.b.integer(1);
+    let top = f.b.compare(Cmp::Eq, over, one);
+    let p = f.b.finish(Some(top)).expect("finish");
+    assert_eq!(
+      p.words()[..4],
+      [
+        0x0001_0001, // r0 = val
+        0x0003_801E, // r0 = r0 × 3, instruction 94
+        0x0005_0041, // r1 = n
+        0x0000_0223, // r0 = what is over of r0 ÷ r1, instruction 35
+      ]
+    );
+    let inputs = [0i64; 16];
+    let row = |val: Option<i64>, n: i64| {
+      [Some(1), val, None, None, None, Some(n), None]
+    };
+    let ran = |val, n| run(p.words(), &row(val, n), &inputs).map(|r| r.0);
+    assert_eq!(ran(Some(5), 7), Ok(true));
+    assert_eq!(ran(Some(4), 7), Ok(false));
+    assert_eq!(ran(None, 7), Ok(false));
+    assert_eq!(ran(Some(5), 0), Err("887".to_string()));
+  }
+
+  #[test]
+  fn each_value_of_arithmetic_is_assigned_as_sql_has_it() {
+    // w = the value of val and n; NULL where val is.
+    type Make = fn(&mut ProgramBuilder, Value, Value) -> Value;
+    let assign = |make: Make, val: Option<i64>, n: i64| {
+      let mut f = Fixture::new();
+      let x = f.b.column(VAL);
+      let y = f.b.column(N);
+      let v = make(&mut f.b, x, y);
+      f.b.assign(W, v);
+      let p = f.b.finish(None).expect("finish");
+      let row = [Some(1), val, None, None, None, Some(n), None];
+      run(p.words(), &row, &[0i64; 16]).map(|(_, w)| w[0].1)
+    };
+    let val = Some(45);
+    assert_eq!(assign(|b, x, y| b.multiply(x, y), val, -7), Ok(Some(-315)));
+    assert_eq!(assign(|b, x, y| b.divide(x, y), val, 7), Ok(Some(6)));
+    assert_eq!(assign(|b, x, y| b.remainder(x, y), val, 7), Ok(Some(3)));
+    assert_eq!(assign(|b, x, y| b.divide(x, y), Some(-45), 7), Ok(Some(-6)));
+    assert_eq!(
+      assign(|b, x, y| b.remainder(x, y), Some(-45), 7),
+      Ok(Some(-3))
+    );
+    assert_eq!(assign(|b, x, y| b.multiply(x, y), None, 7), Ok(None));
+    assert_eq!(assign(|b, x, y| b.divide(x, y), None, 0), Ok(None));
+    // Nested, with integers: ((val × 100) ÷ 7) % 500, and a factor
+    // too wide for the instruction's field, or below 0, which goes by
+    // a register.
+    let nested: Make = |b, x, _| {
+      let hundred = b.integer(100);
+      let seven = b.integer(7);
+      let half = b.integer(500);
+      let product = b.multiply(x, hundred);
+      let share = b.divide(product, seven);
+      b.remainder(share, half)
+    };
+    assert_eq!(assign(nested, val, 0), Ok(Some(45 * 100 / 7 % 500)));
+    let wide: Make = |b, x, _| {
+      let factor = b.integer(0x1_0000);
+      b.multiply(factor, x)
+    };
+    assert_eq!(assign(wide, val, 0), Ok(Some(45 << 16)));
+    let negative: Make = |b, x, _| {
+      let divisor = b.integer(-7);
+      b.divide(x, divisor)
+    };
+    assert_eq!(assign(negative, val, 0), Ok(Some(-6)));
+    // A divisor of 0 the row gives fails the operation, as a product
+    // that does not fit does; an integer of 0 fails the finish.
+    assert_eq!(
+      assign(|b, x, y| b.divide(x, y), val, 0),
+      Err("887".to_string())
+    );
+    assert_eq!(
+      assign(|b, x, y| b.remainder(x, y), val, 0),
+      Err("887".to_string())
+    );
+    assert_eq!(
+      assign(|b, x, y| b.multiply(x, y), Some(i64::MAX), 2),
+      Err("854".to_string())
+    );
+    for divides in [false, true] {
+      let mut f = Fixture::new();
+      let x = f.b.column(VAL);
+      let zero = f.b.integer(0);
+      let v = if divides {
+        f.b.divide(x, zero)
+      } else {
+        f.b.remainder(x, zero)
+      };
+      f.b.assign(W, v);
+      let e = f.b.finish(None).expect_err("divisor");
+      assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM);
+    }
+  }
+
+  #[test]
+  fn a_division_whose_answer_is_not_needed_is_still_worked_out() {
+    // 6 divided is never NULL, so IS NOT NULL is known to hold; the
+    // division is made all the same, and a divisor of 0 fails as it
+    // would in any other place. So does a product that does not fit.
+    let build = |op: MathOp, by: fn(&mut ProgramBuilder) -> Value| {
+      let mut f = Fixture::new();
+      let six = f.b.integer(6);
+      let by = by(&mut f.b);
+      let v = match op {
+        MathOp::Multiply => f.b.multiply(six, by),
+        MathOp::Divide => f.b.divide(six, by),
+        MathOp::Remainder => f.b.remainder(six, by),
+      };
+      let top = f.b.is_not_null(v);
+      f.b.finish(Some(top))
+    };
+    let row = [Some(1), Some(1), None, None, None, Some(0), None];
+    let mut inputs = [0i64; 16];
+    for op in [MathOp::Divide, MathOp::Remainder] {
+      let e = build(op, |b| b.integer(0)).expect_err("the divisor");
+      assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM);
+      let p = build(op, |b| b.input(2)).expect("finish");
+      assert_eq!(p.inputs(), 0b100);
+      inputs[2] = 4;
+      assert_eq!(run(p.words(), &row, &inputs).map(|r| r.0), Ok(true));
+      inputs[2] = 0;
+      let ran = run(p.words(), &row, &inputs).map(|r| r.0);
+      assert_eq!(ran, Err("887".to_string()));
+    }
+    let p = build(MathOp::Multiply, |b| b.input(2)).expect("finish");
+    inputs[2] = 4;
+    assert_eq!(run(p.words(), &row, &inputs).map(|r| r.0), Ok(true));
+    inputs[2] = i64::MAX;
+    let ran = run(p.words(), &row, &inputs).map(|r| r.0);
+    assert_eq!(ran, Err("854".to_string()));
+    // And a sum: 6 and the greatest number are more than 64 bits hold.
+    for add in [true, false] {
+      let mut f = Fixture::new();
+      let six = f.b.integer(if add { 6 } else { -6 });
+      let n = f.b.input(2);
+      let sum = if add {
+        f.b.add(six, n)
+      } else {
+        f.b.subtract(six, n)
+      };
+      let top = f.b.is_not_null(sum);
+      let p = f.b.finish(Some(top)).expect("finish");
+      assert_eq!(p.inputs(), 0b100);
+      inputs[2] = 4;
+      assert_eq!(run(p.words(), &row, &inputs).map(|r| r.0), Ok(true));
+      inputs[2] = i64::MAX;
+      let ran = run(p.words(), &row, &inputs).map(|r| r.0);
+      assert_eq!(ran, Err("854".to_string()));
+    }
+  }
+
+  #[test]
   fn a_shift_whose_answer_is_not_needed_is_still_worked_out() {
     // 1 shifted is never NULL, so IS NOT NULL is known to hold; the
     // shift is made all the same, and a count that is none fails as it
@@ -2190,12 +2582,12 @@ mod tests {
       let ran = run(p.words(), &row, &inputs).map(|r| r.0);
       assert_eq!(ran, Err("891".to_string()), "compared {}", compared);
     }
-    // A sum cannot fail, and is left out as before.
+    // A value that cannot fail is left out as before.
     let mut f = Fixture::new();
-    let one = f.b.integer(1);
     let n = f.b.input(2);
-    let sum = f.b.add(one, n);
-    let top = f.b.is_not_null(sum);
+    let seven = f.b.integer(7);
+    let masked = f.b.bit_and(n, seven);
+    let top = f.b.is_not_null(masked);
     let p = f.b.finish(Some(top)).expect("finish");
     assert_eq!(p.words(), [0x12, 0x0272_0013]);
     assert_eq!(p.inputs(), 0);
@@ -2447,8 +2839,7 @@ mod tests {
         }
         7 | 8 => {
           regs[r4] = match (regs[r1], regs[r2]) {
-            (Some(a), Some(b)) if insn == 7 => Some(a + b),
-            (Some(a), Some(b)) => Some(a - b),
+            (Some(a), Some(b)) => Some(sum_op(insn == 7, a, b)?),
             _ => None,
           };
           pc += 1;
@@ -2456,8 +2847,7 @@ mod tests {
         71 | 72 => {
           let k = field as i64;
           regs[r3] = match regs[r1] {
-            Some(a) if insn == 71 => Some(a + k),
-            Some(a) => Some(a - k),
+            Some(a) => Some(sum_op(insn == 71, a, k)?),
             None => None,
           };
           pc += 1;
@@ -2531,6 +2921,18 @@ mod tests {
           };
           pc += 1;
         }
+        30 | 31 | 35 | 94 | 95 | 99 => {
+          let second = if insn >= 64 {
+            Some(field as i64)
+          } else {
+            regs[r2]
+          };
+          regs[r3] = match (regs[r1], second) {
+            (Some(a), Some(b)) => Some(math_op(insn & 63, a, b)?),
+            _ => None,
+          };
+          pc += 1;
+        }
         36 => {
           regs[r3] = regs[r1].map(|a| !a);
           pc += 1;
@@ -2558,6 +2960,32 @@ mod tests {
       33 => a | b,
       _ => a ^ b,
     })
+  }
+
+  /// `a + b`, or `a − b`: one that does not fit 64 bits is the data
+  /// node's error.
+  fn sum_op(add: bool, a: i64, b: i64) -> Result<i64, String> {
+    let result = if add {
+      a.checked_add(b)
+    } else {
+      a.checked_sub(b)
+    };
+    result.ok_or_else(|| "854".to_string())
+  }
+
+  /// Instruction of arithmetic `insn` of `a` and `b`, both signed: a
+  /// divisor of 0 and a result beyond 64 bits are the data node's
+  /// errors.
+  fn math_op(insn: u32, a: i64, b: i64) -> Result<i64, String> {
+    if insn != 30 && b == 0 {
+      return Err("887".to_string());
+    }
+    let result = match insn {
+      30 => a.checked_mul(b),
+      31 => a.checked_div(b),
+      _ => a.checked_rem(b),
+    };
+    result.ok_or_else(|| "854".to_string())
   }
 
   /// Comparison `cmp`, 0 to 5, of `a` with `b`.
@@ -2601,6 +3029,11 @@ mod tests {
         let y = value_of(b, *y, row, inputs)?;
         Some(bit_op(*op as u32, x, y).expect("a count of bits"))
       }
+      ValueNode::Math(op, x, y) => {
+        let x = value_of(b, *x, row, inputs)?;
+        let y = value_of(b, *y, row, inputs)?;
+        Some(math_op(*op as u32, x, y).expect("a result"))
+      }
       ValueNode::BitNot(x) => Some(!value_of(b, *x, row, inputs)?),
     }
   }
@@ -2626,6 +3059,7 @@ mod tests {
         };
         Some(holds(index, x, y))
       }
+      CondNode::Like(..) => panic!("the model has no characters"),
       CondNode::IsNull(v) => Some(value_of(b, v, row, inputs).is_none()),
       CondNode::IsNotNull(v) => Some(value_of(b, v, row, inputs).is_some()),
       CondNode::And(x, y) => {
