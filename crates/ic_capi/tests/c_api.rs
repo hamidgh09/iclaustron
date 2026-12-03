@@ -1810,6 +1810,83 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
     ic_program_free(unmatched);
     ic_program_free(matched);
 
+    // Columns compared by instructions: a tag that is not NULL, a val
+    // that holds a value, id < val, and tag >= 'tag3' as characters
+    // compare, which 'tag1', 'tag10' and 'tag2' are not.
+    let row_size = ic_record_row_size(rec) as usize;
+    let mut three = vec![0u8; row_size];
+    put(rec, three.as_mut_ptr(), row_size, &[(tag, "tag3")]);
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let yes = ic_instructions_label(steps);
+    let no = ic_instructions_label(steps);
+    let held = ic_instructions_label(steps);
+    assert_eq!(ic_instructions_jump_if_column_null(steps, tag, no), 0);
+    assert_eq!(ic_instructions_jump_if_column_value(steps, val, held), 0);
+    assert_eq!(ic_instructions_refuse(steps), 0);
+    assert_eq!(ic_instructions_place(steps, held), 0);
+    let ret = ic_instructions_jump_if_columns(steps, IC_CMP_GE, id, val, no);
+    assert_eq!(ret, 0);
+    let ret = ic_instructions_jump_if_column(
+      steps,
+      IC_CMP_GE,
+      tag,
+      rec,
+      three.as_ptr(),
+      row_size,
+      yes,
+    );
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_place(steps, no), 0);
+    assert_eq!(ic_instructions_refuse(steps), 0);
+    assert_eq!(ic_instructions_place(steps, yes), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut compared: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut compared);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(
+      ic_instructions_jump_if_column(
+        steps,
+        IC_CMP_GE,
+        tag,
+        std::ptr::null(),
+        three.as_ptr(),
+        row_size,
+        yes
+      ),
+      IC_ERROR_NULL_POINTER
+    );
+    // An unknown comparison, and columns of two types, fail the finish.
+    for unknown in [true, false] {
+      let ret = if unknown {
+        ic_instructions_jump_if_columns(steps, 99, id, val, yes)
+      } else {
+        ic_instructions_jump_if_columns(steps, IC_CMP_EQ, tag, val, yes)
+      };
+      assert_eq!(ret, 0);
+      assert_eq!(ic_instructions_accept(steps), 0);
+      let ret = ic_instructions_finish(steps, &mut refused);
+      assert_ne!(ret, 0, "unknown {}", unknown);
+      ic_instructions_free(steps);
+      assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    }
+    ic_instructions_free(steps);
+    assert_eq!(ic_apid_conn_set_scan_program(conn, scan, compared), 0);
+    assert_eq!(ic_apid_conn_start_scan(conn, scan, &args), 0);
+    let mut ids: Vec<i64> = Vec::new();
+    loop {
+      let ret = ic_apid_conn_next_row(conn, scan, &mut more);
+      assert_eq!(ret, 0, "next row: {}", message(ret));
+      if !more {
+        break;
+      }
+      let row = ic_apid_scan_row(conn, scan, &mut len);
+      ids.push(get(rec, row, len, id).parse().expect("an id"));
+    }
+    ids.sort();
+    assert_eq!(ids, [3, 4, 5, 6, 7, 8, 9], "tag from tag3 on");
+    assert_eq!(ic_apid_conn_set_scan_program(conn, scan, filter), 0);
+    ic_program_free(compared);
+
     // WHERE val < input 0, val = val + 1, on an update of row 3.
     assert_eq!(ic_program_builder_create(table, &mut builder), 0);
     let column = ic_program_column(builder, val);

@@ -2606,6 +2606,34 @@ reference API's builder has. Not yet seen by the author (Q22).
 - Not in it: the reference API's conversions between numbers and
   text, its searches and its sort; an example.
 
+### 11.13 Columns compared by instructions (2026-12-03)
+
+What the `InstructionBuilder` lacked beside the other builder: a
+comparison of a column no register holds, a string, a decimal, a
+date. The instructions were the `ProgramWriter`'s already (23, 24, 25
+and 27), and the other builder's conditions are made of them.
+
+- `InstructionBuilder`: `jump_if_column(cmp, column, rec, row, to)`,
+  `jump_if_columns(cmp, a, b, to)`, `jump_if_column_null`,
+  `jump_if_column_value`. A NULL goes on.
+- `program.rs`: the value of a record's row and the test of one type
+  are functions both builders use.
+- C: `ic_instructions_jump_if_column`, `_jump_if_columns`,
+  `_jump_if_column_null`, `_jump_if_column_value`.
+- Tests. Unit: the words; each comparison on the model, below, the
+  same and above, with a value and with a column; a NULL on either
+  side; a loop with one in it; a column on disk; what the finish
+  refuses. Integration, `col_`: a scan by each of the six comparisons
+  of INT, TINYINT, BIGINT UNSIGNED, VARCHAR by a collation, CHAR,
+  VARBINARY, DECIMAL, DATE, DOUBLE and a VARCHAR of two length bytes
+  with a row's value, the rows MySQL finds, and the other builder's
+  condition the same; two columns; NULL and not; three tests in one
+  program; an update whose loop compares a string on each turn. The C
+  API's program test compares through the header.
+- Not in it: a column compared with a value each operation sets
+  (the reference's `branch_col_eq_param`), and the tests of a
+  column's bits against a mask.
+
 ## Phase 12 — BLOB, TEXT and JSON (about 7 weeks)
 
 Planned with the author on 2026-11-11, from the author's model of how

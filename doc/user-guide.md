@@ -914,6 +914,19 @@ same way, with the same inputs.
   `jump_if_not_like(column, pattern, label)`, on a column of characters
   or of bytes and not on a register, the pattern as "Patterns" has it.
   A NULL column takes neither jump and goes on;
+- columns compared where they are, of any type, a string, a decimal or
+  a date among them, which no register holds:
+  `jump_if_column(cmp, column, rec, row, label)` compares the column
+  with its own value in `row`, a row you have filled as you fill one
+  to write, laid out by `rec`; the value is copied when the instruction
+  is written. `jump_if_columns(cmp, a, b, label)` compares two columns
+  of one type, length, precision, scale and collation. Both read the
+  column first, so `Cmp::Lt` jumps where the column is the lesser, and
+  characters compare by the column's collation. A NULL column goes on
+  and does not jump, whatever the comparison; a NULL value in the row
+  is refused at the finish. `jump_if_column_null(column, label)` and
+  `jump_if_column_value(column, label)` tell a NULL column from one
+  that holds a value;
 - `copy(dest, src)`, a register into another, NULL or unsigned as it
   is; and `jump_if_integer(cmp, reg, k, label)`, a register compared
   with an integer of 0 to 63 in one instruction, where `jump_if` needs

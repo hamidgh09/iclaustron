@@ -7931,6 +7931,111 @@ pub unsafe extern "C" fn ic_instructions_jump_if_null(
   }
 }
 
+/// Jump to `to` if `column`, of any type, compares as `cmp` says, an
+/// `IC_CMP_*`, with its value in `row`, a row of `len` bytes laid out
+/// by `rec`, a record over the builder's table; else go on, as a NULL
+/// column does. The value is copied now, and characters compare by the
+/// column's collation. A NULL in the row fails the finish
+/// (`IC_ERROR_BAD_PROGRAM`): `ic_instructions_jump_if_column_null`
+/// tests for one. `IC_ERROR_NULL_POINTER` for a null `rec`.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`; a non-null `rec` is a record handle not
+/// yet freed; a non-null `row` points to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_column(
+  builder: *mut IcInstructionBuilder,
+  cmp: u32,
+  column: u32,
+  rec: *const IcRecord,
+  row: *const u8,
+  len: usize,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let rec = match unsafe { record_of(rec) } {
+    Some(rec) => rec,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  // SAFETY: the caller's promise.
+  let bytes = unsafe { row_arg(row, len) };
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| match cmp_from_c(cmp) {
+      Some(cmp) => {
+        i.jump_if_column(cmp, column, rec, bytes, Label::from_u32(to))
+      }
+      // No register is the ninth: the builder keeps the error.
+      None => i.set_null(IC_PROGRAM_REGISTERS),
+    })
+  }
+}
+
+/// Jump to `to` if column `a` compares with column `b` as `cmp` says,
+/// an `IC_CMP_*`, else go on, as it does where either is NULL. The two
+/// are of one type, length, precision, scale and collation, or the
+/// finish fails (`IC_ERROR_NOT_COMPARABLE`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_columns(
+  builder: *mut IcInstructionBuilder,
+  cmp: u32,
+  a: u32,
+  b: u32,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| match cmp_from_c(cmp) {
+      Some(cmp) => i.jump_if_columns(cmp, a, b, Label::from_u32(to)),
+      // No register is the ninth: the builder keeps the error.
+      None => i.set_null(IC_PROGRAM_REGISTERS),
+    })
+  }
+}
+
+/// Jump to `to` if `column`, of any type, is NULL, else go on.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_column_null(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |b| {
+      b.jump_if_column_null(column, Label::from_u32(to))
+    })
+  }
+}
+
+/// Jump to `to` if `column`, of any type, holds a value, else go on.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_column_value(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |b| {
+      b.jump_if_column_value(column, Label::from_u32(to))
+    })
+  }
+}
+
 /// Jump to `to` if `column`, one of characters or of bytes, matches
 /// the `len` bytes of `pattern` as SQL's LIKE has it, else go on; a
 /// NULL column goes on. The pattern is as `ic_program_like`'s: an

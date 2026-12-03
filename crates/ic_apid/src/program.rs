@@ -127,7 +127,7 @@ impl Cmp {
 
   /// The comparison with its values the other way round: a < b is
   /// b > a.
-  fn swapped(self) -> Cmp {
+  pub(crate) fn swapped(self) -> Cmp {
     match self {
       Cmp::Eq => Cmp::Eq,
       Cmp::Ne => Cmp::Ne,
@@ -138,7 +138,7 @@ impl Cmp {
     }
   }
 
-  fn column_cmp(self) -> ColumnCmp {
+  pub(crate) fn column_cmp(self) -> ColumnCmp {
     match self {
       Cmp::Eq => ColumnCmp::Eq,
       Cmp::Ne => ColumnCmp::Ne,
@@ -612,20 +612,7 @@ impl ProgramBuilder {
     row: &[u8],
     id: u32,
   ) -> Result<Option<Vec<u8>>, IcError> {
-    let table = rec.table();
-    if table.table_id() != self.table.table_id()
-      || table.table_version() != self.table.table_version()
-    {
-      return Err(IcError::new(err::IC_ERROR_RECORD_LAYOUT));
-    }
-    let position = match rec.position_of(id) {
-      Some(position) => position,
-      None => return Err(IcError::new(err::IC_ERROR_NO_SUCH_FIELD)),
-    };
-    match row_codec::field_value(rec, position, row)? {
-      Some(bytes) => Ok(Some(bytes.to_vec())),
-      None => Ok(None),
-    }
+    constant_of(&self.table, rec, row, id)
   }
 
   fn push_assignment(
@@ -1545,19 +1532,47 @@ impl<'a> Compiler<'a> {
   /// type, length, precision, scale and collation: the data node reads
   /// the one as though it were the other (chapter 05 §9.3).
   fn same_type(&self, x: u32, y: u32) -> Result<(), IcError> {
-    let a = self.attr(x)?;
-    let b = self.attr(y)?;
-    if a.type_code != b.type_code
-      || a.length != b.length
-      || a.precision != b.precision
-      || a.scale != b.scale
-      || a.charset != b.charset
-      || a.array_kind != b.array_kind
-    {
+    if !is_same_type(self.attr(x)?, self.attr(y)?) {
       return Err(IcError::new(err::IC_ERROR_NOT_COMPARABLE));
     }
     Ok(())
   }
+}
+
+/// The value of column `id` in `row`, a row laid out by `rec`, a
+/// record over `table`: its bytes as a column test takes them, `None`
+/// for a NULL.
+pub(crate) fn constant_of(
+  table: &TableDef,
+  rec: &Record,
+  row: &[u8],
+  id: u32,
+) -> Result<Option<Vec<u8>>, IcError> {
+  let of = rec.table();
+  if of.table_id() != table.table_id()
+    || of.table_version() != table.table_version()
+  {
+    return Err(IcError::new(err::IC_ERROR_RECORD_LAYOUT));
+  }
+  let position = match rec.position_of(id) {
+    Some(position) => position,
+    None => return Err(IcError::new(err::IC_ERROR_NO_SUCH_FIELD)),
+  };
+  match row_codec::field_value(rec, position, row)? {
+    Some(bytes) => Ok(Some(bytes.to_vec())),
+    None => Ok(None),
+  }
+}
+
+/// Two columns one test compares are of one type, length, precision,
+/// scale and collation.
+pub(crate) fn is_same_type(a: &ColumnProps, b: &ColumnProps) -> bool {
+  a.type_code == b.type_code
+    && a.length == b.length
+    && a.precision == b.precision
+    && a.scale == b.scale
+    && a.charset == b.charset
+    && a.array_kind == b.array_kind
 }
 
 pub(crate) fn is_integer(attr: &ColumnProps) -> bool {

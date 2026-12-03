@@ -66,6 +66,7 @@ use crate::program;
 use crate::program::Cmp;
 use crate::program::Program;
 use crate::program::ProgramParts;
+use crate::record::Record;
 
 /// The builders made so far, for the next one's mark.
 static IC_BUILDERS_MADE: AtomicU32 = AtomicU32::new(0);
@@ -551,6 +552,99 @@ impl InstructionBuilder {
     self
       .w
       .test_column_value(cmp, NullRule::GoOn, column, pattern, to);
+    self.ended = false;
+  }
+
+  /// Jump to `to` if `column`, of any type, compares as `cmp` says
+  /// with its value in `row`, a row laid out by `rec`, a record over
+  /// the builder's table; else go on, as a NULL column does. The value
+  /// is copied now. Characters compare by the column's collation. A
+  /// NULL in the row is refused at the finish (`IC_ERROR_BAD_PROGRAM`):
+  /// [`jump_if_column_null`](Self::jump_if_column_null) tests for one.
+  pub fn jump_if_column(
+    &mut self,
+    cmp: Cmp,
+    column: u32,
+    rec: &Record,
+    row: &[u8],
+    to: Label,
+  ) {
+    if !self.check_any_column(column) {
+      return;
+    }
+    let bytes = match program::constant_of(&self.table, rec, row, column) {
+      // A value of no bytes is a NULL to the data node.
+      Ok(Some(bytes)) if !bytes.is_empty() => bytes,
+      Ok(_) => {
+        self.fail(err::IC_ERROR_BAD_PROGRAM);
+        return;
+      }
+      Err(e) => {
+        self.fail(e.code);
+        return;
+      }
+    };
+    let to = match self.check_jump(to) {
+      Some(to) => to,
+      None => return,
+    };
+    // The value stands first in a column test.
+    let cmp = cmp.swapped().column_cmp();
+    self
+      .w
+      .test_column_value(cmp, NullRule::GoOn, column, &bytes, to);
+    self.ended = false;
+  }
+
+  /// Jump to `to` if column `a` compares with column `b` as `cmp`
+  /// says, else go on, as it does where either is NULL. The two are of
+  /// one type, length, precision, scale and collation, or the finish
+  /// refuses (`IC_ERROR_NOT_COMPARABLE`).
+  pub fn jump_if_columns(&mut self, cmp: Cmp, a: u32, b: u32, to: Label) {
+    if !self.check_any_column(a) || !self.check_any_column(b) {
+      return;
+    }
+    let same = match (self.table.field(a), self.table.field(b)) {
+      (Some(x), Some(y)) => program::is_same_type(x, y),
+      _ => false,
+    };
+    if !same {
+      self.fail(err::IC_ERROR_NOT_COMPARABLE);
+      return;
+    }
+    let to = match self.check_jump(to) {
+      Some(to) => to,
+      None => return,
+    };
+    // The other column stands first, as a value does.
+    let cmp = cmp.swapped().column_cmp();
+    self.w.test_column_column(cmp, NullRule::GoOn, a, b, to);
+    self.ended = false;
+  }
+
+  /// Jump to `to` if `column`, of any type, is NULL, else go on.
+  pub fn jump_if_column_null(&mut self, column: u32, to: Label) {
+    if !self.check_any_column(column) {
+      return;
+    }
+    let to = match self.check_jump(to) {
+      Some(to) => to,
+      None => return,
+    };
+    self.w.jump_if_column_null(column, to);
+    self.ended = false;
+  }
+
+  /// Jump to `to` if `column`, of any type, holds a value, else go on.
+  pub fn jump_if_column_value(&mut self, column: u32, to: Label) {
+    if !self.check_any_column(column) {
+      return;
+    }
+    let to = match self.check_jump(to) {
+      Some(to) => to,
+      None => return,
+    };
+    self.w.jump_if_column_value(column, to);
     self.ended = false;
   }
 
@@ -1204,6 +1298,228 @@ mod tests {
         b.accept();
       }),
       err::IC_ERROR_BAD_PROGRAM
+    );
+  }
+
+  /// A row of the default record with `value` in INT column `id`, or
+  /// NULL there.
+  fn int_row(rec: &Record, id: u32, value: Option<i32>) -> Vec<u8> {
+    let mut row = vec![0u8; rec.row_size() as usize];
+    let position = rec.position_of(id).expect("position");
+    match value {
+      Some(value) => {
+        let at = rec.field(position).expect("field").offset() as usize;
+        row[at..at + 4].copy_from_slice(&value.to_le_bytes());
+      }
+      None => rec.set_null(&mut row, position, true).expect("null"),
+    }
+    row
+  }
+
+  /// Whether `p` accepts a row whose val and w are these.
+  fn accepts(p: &Program, val: Option<i64>, w: Option<i64>) -> bool {
+    let row = [Some(1), val, None, None, None, Some(0), w];
+    let (code, _) = run_model_code(p.words(), &row, &[0; 16]).expect("run");
+    code.is_none()
+  }
+
+  #[test]
+  fn a_column_is_compared_with_a_value_and_with_a_column() {
+    let t = test_table();
+    let rec = Record::default_for(&t, None).expect("record");
+    let ten = int_row(&rec, VAL, Some(10));
+    // Accept where val > 10; a NULL val goes on, to the refusal.
+    let mut b = InstructionBuilder::new(&t);
+    let hit = b.label();
+    b.jump_if_column(Cmp::Gt, VAL, &rec, &ten, hit);
+    b.refuse();
+    b.place(hit);
+    b.accept();
+    let p = b.finish().expect("finish");
+    // The value stands first, so it is 10 < val; a NULL goes on.
+    assert_eq!(
+      p.words()[..3],
+      [0x0004_20D7, (VAL << 16) | 4, 10] // on 4 words, the 4 bytes after
+    );
+    assert!(accepts(&p, Some(11), None));
+    assert!(!accepts(&p, Some(10), None));
+    assert!(!accepts(&p, Some(-3), None));
+    assert!(!accepts(&p, None, None));
+    assert!(!p.writes());
+    assert!(check_program(&p, &t, false, false).is_ok());
+
+    // Each comparison reads the column first.
+    for (cmp, below, same, above) in [
+      (Cmp::Eq, false, true, false),
+      (Cmp::Ne, true, false, true),
+      (Cmp::Lt, true, false, false),
+      (Cmp::Le, true, true, false),
+      (Cmp::Gt, false, false, true),
+      (Cmp::Ge, false, true, true),
+    ] {
+      let mut b = InstructionBuilder::new(&t);
+      let hit = b.label();
+      b.jump_if_column(cmp, VAL, &rec, &ten, hit);
+      b.refuse();
+      b.place(hit);
+      b.accept();
+      let p = b.finish().expect("finish");
+      assert_eq!(accepts(&p, Some(9), None), below, "{:?} below", cmp);
+      assert_eq!(accepts(&p, Some(10), None), same, "{:?} same", cmp);
+      assert_eq!(accepts(&p, Some(11), None), above, "{:?} above", cmp);
+      // Two columns the same way: val against w.
+      let mut b = InstructionBuilder::new(&t);
+      let hit = b.label();
+      b.jump_if_columns(cmp, VAL, W, hit);
+      b.refuse();
+      b.place(hit);
+      b.accept();
+      let p = b.finish().expect("finish");
+      assert_eq!(p.words()[1], (VAL << 16) | W);
+      assert_eq!(accepts(&p, Some(9), Some(10)), below, "{:?} below", cmp);
+      assert_eq!(accepts(&p, Some(10), Some(10)), same, "{:?} same", cmp);
+      assert_eq!(accepts(&p, Some(11), Some(10)), above, "{:?} above", cmp);
+      // A NULL on either side goes on.
+      assert!(!accepts(&p, None, Some(10)));
+      assert!(!accepts(&p, Some(10), None));
+    }
+
+    // A loop that uses one: count n down from 3 while val is not 10,
+    // which it never is here, and accept; a val of 10 is refused.
+    let mut b = InstructionBuilder::new(&t);
+    let again = b.label();
+    let out = b.label();
+    let bad = b.label();
+    b.set_integer(0, 3);
+    b.place(again);
+    b.jump_if_column(Cmp::Eq, VAL, &rec, &ten, bad);
+    b.jump_if_integer(Cmp::Eq, 0, 0, out);
+    b.subtract_integer(0, 0, 1);
+    b.jump(again);
+    b.place(bad);
+    b.refuse();
+    b.place(out);
+    b.accept();
+    let p = b.finish().expect("finish");
+    assert!(accepts(&p, Some(7), None));
+    assert!(!accepts(&p, Some(10), None));
+  }
+
+  #[test]
+  fn a_column_of_any_type_is_tested_for_null() {
+    let t = test_table();
+    // Accept a NULL val, refuse a row whose w holds a value.
+    let mut b = InstructionBuilder::new(&t);
+    let null = b.label();
+    let value = b.label();
+    b.jump_if_column_value(W, value);
+    b.jump_if_column_null(VAL, null);
+    b.refuse_with(6005);
+    b.place(null);
+    b.accept();
+    b.place(value);
+    b.refuse();
+    let p = b.finish().expect("finish");
+    assert_eq!(p.words()[0] & 0xFFFF, 25);
+    assert_eq!(p.words()[1], W << 16);
+    assert_eq!(p.words()[2] & 0xFFFF, 24);
+    assert_eq!(p.words()[3], VAL << 16);
+    assert!(accepts(&p, None, None));
+    assert!(!accepts(&p, None, Some(1)));
+    let row = [Some(1), Some(2), None, None, None, Some(0), None];
+    let (code, _) = run_model_code(p.words(), &row, &[0; 16]).expect("run");
+    assert_eq!(code, Some(6005));
+    // A column of characters is tested as an integer is.
+    let mut b = InstructionBuilder::new(&t);
+    let null = b.label();
+    b.jump_if_column_null(NAME, null);
+    b.accept();
+    b.place(null);
+    b.refuse();
+    assert_eq!(b.finish().expect("finish").words()[1], NAME << 16);
+    // One kept on disk makes the program use the disk.
+    let disk = test_table_with_disk(W);
+    let rec = Record::default_for(&disk, None).expect("record");
+    let five = int_row(&rec, W, Some(5));
+    for which in 0..4 {
+      let mut b = InstructionBuilder::new(&disk);
+      let to = b.label();
+      match which {
+        0 => b.jump_if_column_null(W, to),
+        1 => b.jump_if_column_value(W, to),
+        2 => b.jump_if_column(Cmp::Eq, W, &rec, &five, to),
+        _ => b.jump_if_columns(Cmp::Eq, VAL, W, to),
+      }
+      b.accept();
+      b.place(to);
+      b.accept();
+      assert!(b.finish().expect("finish").uses_disk(), "{}", which);
+    }
+  }
+
+  #[test]
+  fn a_column_test_is_refused_where_it_cannot_be_made() {
+    let t = test_table();
+    let rec = Record::default_for(&t, None).expect("record");
+    let ten = int_row(&rec, VAL, Some(10));
+    let null = int_row(&rec, VAL, None);
+    let finish = |write: &dyn Fn(&mut InstructionBuilder, Label)| {
+      let mut b = InstructionBuilder::new(&t);
+      let to = b.label();
+      write(&mut b, to);
+      b.accept();
+      b.place(to);
+      b.accept();
+      b.finish().map(|_| ()).map_err(|e| e.code)
+    };
+    // A NULL has nothing to compare with.
+    assert_eq!(
+      finish(&|b, to| b.jump_if_column(Cmp::Eq, VAL, &rec, &null, to)),
+      Err(err::IC_ERROR_BAD_PROGRAM)
+    );
+    // No such column, in the table or in the record.
+    assert_eq!(
+      finish(&|b, to| b.jump_if_column(Cmp::Eq, 99, &rec, &ten, to)),
+      Err(err::IC_ERROR_NO_SUCH_FIELD)
+    );
+    let only_id = Record::default_for(&t, Some(&[0])).expect("record");
+    let key = vec![0u8; only_id.row_size() as usize];
+    assert_eq!(
+      finish(&|b, to| b.jump_if_column(Cmp::Eq, VAL, &only_id, &key, to)),
+      Err(err::IC_ERROR_NO_SUCH_FIELD)
+    );
+    for column in [99, VAL] {
+      assert_eq!(
+        finish(&|b, to| b.jump_if_columns(Cmp::Eq, column, 99, to)),
+        Err(err::IC_ERROR_NO_SUCH_FIELD)
+      );
+    }
+    assert_eq!(
+      finish(&|b, to| b.jump_if_column_null(99, to)),
+      Err(err::IC_ERROR_NO_SUCH_FIELD)
+    );
+    assert_eq!(
+      finish(&|b, to| b.jump_if_column_value(99, to)),
+      Err(err::IC_ERROR_NO_SUCH_FIELD)
+    );
+    // Columns of two types are not compared: an INT and a BIGINT.
+    assert_eq!(
+      finish(&|b, to| b.jump_if_columns(Cmp::Lt, VAL, BIG, to)),
+      Err(err::IC_ERROR_NOT_COMPARABLE)
+    );
+    assert_eq!(
+      finish(&|b, to| b.jump_if_columns(Cmp::Lt, NAME, VAL, to)),
+      Err(err::IC_ERROR_NOT_COMPARABLE)
+    );
+    // Another builder's label.
+    let mut other = InstructionBuilder::new(&t);
+    let theirs = other.label();
+    let mut b = InstructionBuilder::new(&t);
+    b.jump_if_column_null(VAL, theirs);
+    b.accept();
+    assert_eq!(
+      b.finish().map(|_| ()).map_err(|e| e.code),
+      Err(err::IC_ERROR_BAD_PROGRAM)
     );
   }
 

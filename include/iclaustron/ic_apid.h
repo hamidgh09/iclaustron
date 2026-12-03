@@ -4648,6 +4648,66 @@ int32_t ic_instructions_jump_if_null(IC_INSTRUCTION_BUILDER *builder,
                                      IC_PROGRAM_LABEL to);
 
 /*
+ Jump to `to` if `column`, of any type, compares as `cmp` says, an
+ `IC_CMP_*`, with its value in `row`, a row of `len` bytes laid out
+ by `rec`, a record over the builder's table; else go on, as a NULL
+ column does. The value is copied now, and characters compare by the
+ column's collation. A NULL in the row fails the finish
+ (`IC_ERROR_BAD_PROGRAM`): `ic_instructions_jump_if_column_null`
+ tests for one. `IC_ERROR_NULL_POINTER` for a null `rec`.
+
+ # Safety
+
+ As `ic_instructions_place`; a non-null `rec` is a record handle not
+ yet freed; a non-null `row` points to `len` readable bytes.
+ */
+int32_t ic_instructions_jump_if_column(IC_INSTRUCTION_BUILDER *builder,
+                                       uint32_t cmp,
+                                       uint32_t column,
+                                       const IC_RECORD *rec,
+                                       const uint8_t *row,
+                                       size_t len,
+                                       IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if column `a` compares with column `b` as `cmp` says,
+ an `IC_CMP_*`, else go on, as it does where either is NULL. The two
+ are of one type, length, precision, scale and collation, or the
+ finish fails (`IC_ERROR_NOT_COMPARABLE`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_jump_if_columns(IC_INSTRUCTION_BUILDER *builder,
+                                        uint32_t cmp,
+                                        uint32_t a,
+                                        uint32_t b,
+                                        IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if `column`, of any type, is NULL, else go on.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_jump_if_column_null(IC_INSTRUCTION_BUILDER *builder,
+                                            uint32_t column,
+                                            IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if `column`, of any type, holds a value, else go on.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_jump_if_column_value(IC_INSTRUCTION_BUILDER *builder,
+                                             uint32_t column,
+                                             IC_PROGRAM_LABEL to);
+
+/*
  Jump to `to` if `column`, one of characters or of bytes, matches
  the `len` bytes of `pattern` as SQL's LIKE has it, else go on; a
  NULL column goes on. The pattern is as `ic_program_like`'s: an

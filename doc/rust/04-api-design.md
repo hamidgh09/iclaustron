@@ -1348,7 +1348,19 @@ seen by the author: its names and its shape are Q22.
   on disk, with the rule that a NULL goes on, so that the two together
   tell a NULL from the rest. Since phase 11.10,
   `jump_if_integer(cmp, reg, value, to)`, the register on the left
-  and the integer 0 to 63, a greater one failing the finish.
+  and the integer 0 to 63, a greater one failing the finish. Since
+  phase 11.13, the comparisons of a column of any type that the other
+  builder makes of a condition:
+  `jump_if_column(cmp, column, rec, row, to)`, the value the column's
+  own in a row of a record over the table, taken as
+  `ProgramBuilder::constant` takes one and copied then;
+  `jump_if_columns(cmp, a, b, to)`, two columns of one type, else
+  `IC_ERROR_NOT_COMPARABLE`; `jump_if_column_null(column, to)` and
+  `jump_if_column_value(column, to)`. The method reads the column
+  first and the instruction the value, so the comparison is turned
+  round as it is written. A NULL goes on, as for a pattern. A NULL
+  value in the row is `IC_ERROR_BAD_PROGRAM`: the data node takes a
+  value of no bytes for one, and the comparison would never hold.
 - **Endings**: `accept()`; `refuse()`, whose word is among those
   rewritten as the program goes out, 626 or 6000; `refuse_with(code)`,
   6001 to 6999, which makes the program one with codes of its own, so
@@ -1384,7 +1396,10 @@ instruction, each returning 0 unless its builder is null:
 and each with `_integer`, `_bit_not`, `_shift_left`, `_shift_right` and
 each with `_integer`, `_jump`, `_jump_if`,
 `_jump_if_null`, `_jump_if_value`, `_jump_if_like`,
-`_jump_if_not_like` (`b, column, pattern, len, to`), `_copy`,
+`_jump_if_not_like` (`b, column, pattern, len, to`),
+`_jump_if_column` (`b, cmp, column, rec, row, len, to`),
+`_jump_if_columns`, `_jump_if_column_null`, `_jump_if_column_value`,
+`_copy`,
 `_jump_if_integer`, `_read_column_to_memory`, `_read_column_part`,
 `_load`, `_load_at`, `_store`, `_store_at` (each with an `IC_MEMORY_*`
 first), `_store_register`, `_copy_to_memory` (`b, at, size, bytes,

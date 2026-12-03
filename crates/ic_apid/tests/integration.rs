@@ -14864,6 +14864,296 @@ fn mem_bytes_are_appended_to_a_column_and_written_into_one() {
   assert_eq!(m.value(1, &patch(fix, 0, b"ab")), Err(IC_IT_MEM_FIXED));
 }
 
+// ---- columns compared by instructions (phase 11.13) ----
+
+/// Make and fill the `col_api` table. Row 3 is all NULLs, row 6 all
+/// empty or its type's least, and row 4 is the one the others are
+/// compared with.
+fn fill_col() -> Option<()> {
+  mysql(&format!(
+    "SET NAMES utf8mb4;
+     CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.col_api;
+     CREATE TABLE {db}.col_api (
+       id INT NOT NULL PRIMARY KEY,
+       i INT, j INT, t TINYINT, b BIGINT UNSIGNED,
+       s VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,
+       s2 VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,
+       c CHAR(6) CHARACTER SET latin1 COLLATE latin1_swedish_ci,
+       vb VARBINARY(20), d DECIMAL(10,2), dt DATE, f DOUBLE,
+       note VARCHAR(300) CHARACTER SET latin1 COLLATE latin1_bin,
+       w BIGINT
+     ) ENGINE=NDB;
+     INSERT INTO {db}.col_api VALUES
+       (1, -5, 7, -3, 1, 'apple', 'Apple', 'abc', 'Abc', -10.50,
+        '2020-01-31', -1.5, 'Hello', 0),
+       (2, 7, 7, 0, 18446744073709551615, 'Mango', 'mango', 'mno', 'mno',
+        0.00, '2024-02-29', 0, 'hello', 0),
+       (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+        NULL, NULL, 0),
+       (4, 7, -5, 5, 4000000000, 'mango', 'kiwi', 'mno', 'mno', 12.34,
+        '2024-02-29', 2.25, 'hello', 0),
+       (5, 100, 99, 127, 4000000001, 'zebra', 'zebra', 'xyz', 'mnp',
+        12.35, '2025-12-03', 1e10, 'hellp', 0),
+       (6, 7, 8, -128, 0, '', '', '', '', 9999.99, '1999-12-31', 2.25,
+        '', 0),
+       (7, -2147483648, NULL, 5, 4000000000, 'MANGO', NULL, 'MNO', 'mn',
+        12.34, '2024-02-29', 2.250001, 'hell', 0);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// The ids MySQL finds in `col_api` where `condition` holds.
+fn col_sql(condition: &str) -> Vec<i64> {
+  let text = mysql(&format!(
+    "SET NAMES utf8mb4;
+     SELECT id FROM {}.col_api WHERE {} ORDER BY id",
+    IC_IT_DB, condition
+  ))
+  .expect("the ids");
+  let mut ids: Vec<i64> = Vec::new();
+  for id in text.split_whitespace() {
+    ids.push(id.parse().expect("an id"));
+  }
+  ids
+}
+
+/// The ids a scan of `col_api` with `filter` finds, in order.
+fn col_scan(
+  conn: &mut ApidConnection,
+  t: &Table,
+  filter: &Arc<Program>,
+) -> Vec<i64> {
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .set_scan_program(scan, Some(filter))
+    .expect("the filter");
+  let (mut ids, _, error) = scan_ids(conn, t, scan, &ScanArgs::default());
+  ids.sort_unstable();
+  assert!(error.is_none(), "{:?}", error);
+  conn.free_scan(scan).expect("free the scan");
+  ids
+}
+
+/// Row `id` of `col_api`, as the table's record lays it out.
+fn col_row(conn: &mut ApidConnection, t: &Table, id: i64) -> Vec<u8> {
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .start_scan(scan, &ScanArgs::default())
+    .expect("start the scan");
+  let mut found: Option<Vec<u8>> = None;
+  while conn.next_row(scan).expect("a row") {
+    let row = conn.scan_row(scan);
+    if t.get(row, "id") == id.to_string() {
+      found = Some(row.to_vec());
+    }
+  }
+  conn.free_scan(scan).expect("free the scan");
+  found.expect("the row")
+}
+
+/// SQL's sign for a comparison.
+fn col_sign(cmp: Cmp) -> &'static str {
+  match cmp {
+    Cmp::Eq => "=",
+    Cmp::Ne => "<>",
+    Cmp::Lt => "<",
+    Cmp::Le => "<=",
+    Cmp::Gt => ">",
+    Cmp::Ge => ">=",
+  }
+}
+
+const IC_IT_COL_CMPS: [Cmp; 6] =
+  [Cmp::Eq, Cmp::Ne, Cmp::Lt, Cmp::Le, Cmp::Gt, Cmp::Ge];
+
+#[test]
+fn col_a_scan_compares_columns_of_every_type_as_mysql_does() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_col().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "col_api");
+  // Row 4's values are what each column is compared with.
+  let pivot = col_row(&mut conn, &t, 4);
+
+  let mut found_some = 0;
+  for column in ["i", "t", "b", "s", "c", "vb", "d", "dt", "f", "note"] {
+    let id = t.def.field_id(column).expect("the column");
+    for cmp in IC_IT_COL_CMPS {
+      let expect = col_sql(&format!(
+        "{c} {op} (SELECT {c} FROM {db}.col_api WHERE id = 4)",
+        c = column,
+        op = col_sign(cmp),
+        db = IC_IT_DB
+      ));
+      // Row 3's NULL is found by none of them.
+      assert!(!expect.contains(&3), "{} {:?}", column, cmp);
+      found_some += expect.len();
+      // As an instruction that jumps to the ACCEPT.
+      let mut b = InstructionBuilder::new(&t.def);
+      let yes = b.label();
+      b.jump_if_column(cmp, id, &t.rec, &pivot, yes);
+      b.refuse();
+      b.place(yes);
+      b.accept();
+      let filter = b.finish().expect("the filter");
+      let ids = col_scan(&mut conn, &t, &filter);
+      assert_eq!(ids, expect, "{} {:?}", column, cmp);
+      // And the condition the other builder makes of it says the same.
+      let mut b = ProgramBuilder::new(&t.def);
+      let c = b.column(id);
+      let k = b.constant(&t.rec, &pivot, id);
+      let top = b.compare(cmp, c, k);
+      let filter = b.finish(Some(top)).expect("the filter");
+      assert_eq!(col_scan(&mut conn, &t, &filter), expect);
+    }
+  }
+  // 10 columns, 6 rows with values: each row is found by 3 of the 6
+  // comparisons.
+  assert_eq!(found_some, 10 * 6 * 3);
+
+  // Two columns of one type: i with j, and s with s2 by a collation
+  // that takes M for m.
+  for (a, b_name) in [("i", "j"), ("s", "s2")] {
+    let x = t.def.field_id(a).expect("a");
+    let y = t.def.field_id(b_name).expect("b");
+    for cmp in IC_IT_COL_CMPS {
+      let expect = col_sql(&format!("{} {} {}", a, col_sign(cmp), b_name));
+      let mut b = InstructionBuilder::new(&t.def);
+      let yes = b.label();
+      b.jump_if_columns(cmp, x, y, yes);
+      b.refuse();
+      b.place(yes);
+      b.accept();
+      let filter = b.finish().expect("the filter");
+      let ids = col_scan(&mut conn, &t, &filter);
+      assert_eq!(ids, expect, "{} {:?} {}", a, cmp, b_name);
+    }
+  }
+  assert_eq!(col_sql("i = j"), [2]);
+  assert_eq!(col_sql("s = s2"), [1, 2, 5, 6]);
+
+  // NULL and not, of a column no register holds.
+  for column in ["s", "d", "vb", "j", "s2"] {
+    let id = t.def.field_id(column).expect("the column");
+    for null in [true, false] {
+      let expect = col_sql(&format!(
+        "{} IS {}NULL",
+        column,
+        if null { "" } else { "NOT " }
+      ));
+      let mut b = InstructionBuilder::new(&t.def);
+      let yes = b.label();
+      if null {
+        b.jump_if_column_null(id, yes);
+      } else {
+        b.jump_if_column_value(id, yes);
+      }
+      b.refuse();
+      b.place(yes);
+      b.accept();
+      let filter = b.finish().expect("the filter");
+      let ids = col_scan(&mut conn, &t, &filter);
+      assert_eq!(ids, expect, "{} null {}", column, null);
+    }
+  }
+  assert_eq!(col_sql("s2 IS NULL"), [3, 7]);
+
+  // Several in one program: s = 'mango' and not (d > 12.34), or a
+  // NULL dt, which is rows 2, 4 and 7 and row 3.
+  let s = t.def.field_id("s").expect("s");
+  let d = t.def.field_id("d").expect("d");
+  let dt = t.def.field_id("dt").expect("dt");
+  let mut b = InstructionBuilder::new(&t.def);
+  let yes = b.label();
+  let no = b.label();
+  b.jump_if_column_null(dt, yes);
+  b.jump_if_column(Cmp::Ne, s, &t.rec, &pivot, no);
+  b.jump_if_column(Cmp::Gt, d, &t.rec, &pivot, no);
+  b.place(yes);
+  b.accept();
+  b.place(no);
+  b.refuse();
+  let filter = b.finish().expect("the filter");
+  assert_eq!(col_scan(&mut conn, &t, &filter), [2, 3, 4, 7]);
+}
+
+#[test]
+fn col_a_loop_compares_a_column_of_characters() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_col().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "col_api");
+  let pivot = col_row(&mut conn, &t, 4);
+  let id_column = t.def.field_id("id").expect("id");
+  let s = t.def.field_id("s").expect("s");
+  let c = t.def.field_id("c").expect("c");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+
+  // Three turns of a loop, each adding 2 to w where s is row 4's
+  // mango and 1 where it is not or is NULL; a row whose c is NULL is
+  // refused with a code before the loop.
+  let mut b = InstructionBuilder::new(&t.def);
+  let again = b.label();
+  let hit = b.label();
+  let next = b.label();
+  let has = b.label();
+  b.jump_if_column_value(c, has);
+  b.refuse_with(6031);
+  b.place(has);
+  b.set_integer(0, 0);
+  b.set_integer(1, 3);
+  b.place(again);
+  b.jump_if_column(Cmp::Eq, s, &t.rec, &pivot, hit);
+  b.add_integer(0, 0, 1);
+  b.jump(next);
+  b.place(hit);
+  b.add_integer(0, 0, 2);
+  b.place(next);
+  b.subtract_integer(1, 1, 1);
+  b.jump_if_integer(Cmp::Gt, 1, 0, again);
+  b.write_column(w, 0);
+  b.accept();
+  let program = b.finish().expect("the program");
+  assert!(program.writes());
+
+  let mut m = MemRun {
+    conn: &mut conn,
+    t: &t,
+    key_rec: &key_rec,
+    guarded,
+    w,
+  };
+  let w_of = |id: i64| {
+    count_of(&format!(
+      "SELECT w FROM {}.col_api WHERE id = {}",
+      IC_IT_DB, id
+    ))
+  };
+  for (id, expect) in [(2i64, 6i64), (4, 6), (7, 6), (1, 3), (5, 3), (6, 3)] {
+    assert_eq!(m.run(&program, id), Ok(()), "row {}", id);
+    assert_eq!(w_of(id), expect, "row {}", id);
+  }
+  // Row 3's c is NULL.
+  assert_eq!(m.run(&program, 3), Err(6031));
+  assert_eq!(w_of(3), 0);
+}
+
 // ---- AUTO_INCREMENT (phase 9.2a) ----
 
 /// The values of `id` MySQL's inserts by `who` took, at or above `low`
