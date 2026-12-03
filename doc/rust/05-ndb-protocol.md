@@ -2484,28 +2484,36 @@ basic interpreter of phase 9.1 needs these:
 | 99 | `REMAINDER_IMM` | R3 = what is over of R1 ÷ the field (phase 11.8) |
 | 121 | `READ_INPUT` | R1 = the input in the field, one of 16 opaque 8-byte values (§9.5) |
 
+Memory and small integers (phases 11.10 to 11.12):
+
+| # | Our name | What it does |
+|---|---|---|
+| 47 | `READ_COLUMN_PART` | R4 bytes of the column in bits 19–31, from its byte R2 on, into memory at R1; R3 = the bytes read |
+| 48 | `READ_COLUMN_TO_MEMORY` | the column in the field into memory at R1; R3 = its bytes |
+| 49–52 | `LOAD_8`, `LOAD_16`, `LOAD_32`, `LOAD_64` | R1 = memory at the field: unsigned 8, 16 or 32 bits, or signed 64 |
+| 53–56 | `STORE_8`, `STORE_16`, `STORE_32`, `STORE_64` | memory at the field = R1, in those sizes |
+| 57 | `WRITE_COLUMN_FROM_MEMORY` | the column in the field = R2 bytes of memory at R1 |
+| 58 | `APPEND_COLUMN_FROM_MEMORY` | R2 bytes of memory at R1 appended to it |
+| 59 | `COPY_TO_MEMORY` | the field's bytes, in the words after, to memory at R1; R2 = their number |
+| 60 | `LOAD_SIZE` | R2 = the two bytes of memory at R1, a length |
+| 62 | `STORE_REGISTER` | 8 bytes of memory at the field = R1 |
+| 76–81 | `JUMP_IF_EQ_IMM`, `_NE_IMM`, `_LT_IMM`, `_LE_IMM`, `_GT_IMM`, `_GE_IMM` | jump if R1 compares so with bits 9–14 (0 to 63) |
+| 113–116 | `LOAD_8_AT` … `LOAD_64_AT` | R2 = memory at R1 |
+| 117–120 | `STORE_8_AT` … `STORE_64_AT` | memory at R2 = R1 |
+| 122 | `WRITE_COLUMN_PART` | R2 bytes of memory at R1 into the column in the field, from its byte R3 on |
+| 124 | `STORE_SIZE` | the two bytes of memory at R1 = R2, a length |
+| 125 | `ZERO_MEMORY` | R2 bytes of memory at R1 = 0 |
+
 Described, for later:
 
 | # | Our name | What it does |
 |---|---|---|
 | 30, 31, 35 | `MULTIPLY`, `DIVIDE`, `REMAINDER` | R3 = R1 with R2 |
 | 45 | `SET_DOUBLE` | R1 = the double in the next two words |
-| 48 | `READ_COLUMN_TO_MEMORY` | a column into memory |
-| 49–52 | `LOAD_8`, `LOAD_16`, `LOAD_32`, `LOAD_64` | R1 = memory at the field: unsigned 8, 16 or 32 bits, or signed 64 |
-| 53–56 | `STORE_8`, `STORE_16`, `STORE_32`, `STORE_64` | memory at the field = R1, in those sizes |
-| 57 | `WRITE_COLUMN_FROM_MEMORY` | a column = R2 bytes of memory at R1 |
-| 58 | `APPEND_COLUMN_FROM_MEMORY` | the same appended to a column |
-| 59 | `COPY_TO_MEMORY` | bytes from the program to memory at R1 |
-| 62 | `STORE_REGISTER` | 8 bytes of memory at the field = R1 |
-| 76–81 | `JUMP_IF_EQ_IMM`, `_NE_IMM`, `_LT_IMM`, `_LE_IMM`, `_GT_IMM`, `_GE_IMM` | jump if R1, unsigned, compares so with bits 9–14 (0 to 63) |
-| 94, 95, 99 | `MULTIPLY_IMM`, `DIVIDE_IMM`, `REMAINDER_IMM` | R3 = R1 with the field |
-| 113–116 | `LOAD_8_AT` … `LOAD_64_AT` | R2 = memory at R1 |
-| 117–120 | `STORE_8_AT` … `STORE_64_AT` | memory at R2 = R1 |
 | 123 | `WRITE_OUTPUT` | the output in the field, one of 16, = R1 |
-| 125 | `ZERO_MEMORY` | memory zeroed, R1 and R2 the size and the offset |
 
-Not described, for now or for pushed joins: 37, 38–44, 46, 47, 60,
-61, 63, 65–70, 73–75, 82, 83, 101, 122 and 124. Unused: 0, 84–86,
+Not described, for now or for pushed joins: 37, 38–44, 46,
+61, 63, 65–70, 73–75, 82, 83 and 101. Unused: 0, 84–86,
 88, 89, 100, 102–112, 126, 127. Numbers 87, 90 and 91 are 23, 26 and
 27 with bit 15 set, which a comparison of 8 or more sets (§9.3).
 
@@ -2527,9 +2535,61 @@ integer columns into registers only where they meet an input, an integer
 or a sum (`ic_apid::program`), and rely on the typed reads: every data
 node is a released, stable 26.10 or later, none older (the author,
 2026-10-20; chapter 01), and the 26.10 branch has the commit (seen in
-its tree at d3ba310b593, 2026-10-20). For later: the code reads
+its tree at d3ba310b593, 2026-10-20). The code reads
 `ZERO_MEMORY`'s offset from R1 and its size from R2, the other way round
-from the account.
+from the account, and so it is written (phase 11.11).
+
+The jumps on a small integer and the memory instructions, as read in
+the code and then seen on a 26.10 cluster (2026-12-03, phases 11.10 to
+11.12):
+
+- **76–81.** R1 on the left, the integer in bits 9–14, compared by
+  R1's type: a signed −2 is less than 0, and an unsigned value of 2^64
+  − 1 greater than 63. A NULL R1 is 878. A copy of a register is
+  `ADD_IMM` of 0, which keeps NULL and unsigned.
+- **The memory** is 65 600 bytes for each row, not zeroed; an
+  instruction names bytes 0 to 65 535 (877 beyond). The loads and
+  stores with the place in a register, `LOAD_SIZE` aside, test it for
+  being too great and not for being below 0 (read in the code and not
+  tried).
+- **Loads** of 1, 2 and 4 bytes make the register unsigned, of 8
+  signed. **Stores** of 1, 2 and 4 bytes are of an unsigned register
+  and of 8 of a signed one, anything else being 878; `STORE_REGISTER`
+  takes either. `SET_16`, `SET_32`, `SET_64` and `READ_INPUT` make a
+  signed register.
+- **48 and 47** put a word of the data node's at R1 and the column's
+  bytes after it, as they are kept: length bytes first, one or two.
+  R1 is a multiple of 4, 0 to 32 968 (877). R3 is the bytes read, and
+  NULL for a NULL column; 47 gives NULL also where R2 is past the
+  column's end, and 875 for R4 of 0 or less and for an integer column.
+  **47 reads a column with length bytes from its first byte whatever
+  R2 says**: `varsize_reader` moves a copy of its pointer by the start
+  and copies from the pointer it was given. R3 is right all the same.
+  A column of a fixed size is read as asked.
+- **59** copies the field's bytes, 1 to 32 632 (844 beyond), from the
+  words after it, the last filled out, and sets R2 to their number.
+- **57** takes R2 bytes from 4 after R1, a multiple of 4, as the
+  column's value with its length bytes; 0 bytes make it NULL; more
+  than the column's size is 842. The word at R1 is written over.
+- **58** takes R2 bytes from 8 after R1: length bytes as the column's
+  and what is appended. A column without length bytes is 841, 0 bytes
+  843, a NULL column 829. **It tests R2 against the column's size and
+  not the length the column then has**: an append to a `VARBINARY(300)`
+  holding 300 bytes was taken, and the next read of the row stopped
+  the data node (`DbtupRoutines.cpp:863`, `require(srcBytes <=
+  max_var_size)`), then the other, and the first again when it was
+  started and copied the row to the second. The table had to be
+  dropped with one data node up.
+- **122** takes R2 bytes from 8 after R1, with no length bytes, and
+  writes them from the column's byte R3 on, its length bytes counted;
+  the reference API's account has length bytes before them, and the
+  data node wrote those into the column as bytes. R2 and R3 together
+  beyond the column's size is 842. **Into a NULL column it stopped
+  both data nodes at the commit** (`ndbd_malloc_impl.cpp:4089`,
+  `require(magic == check_magic)`), where the account says the column
+  is made.
+- **60 and 124** read and write two bytes at R1 as a length; 124
+  refuses 0 and less with 875.
 
 The bitwise instructions, as read in the code and then seen on a
 26.10 cluster (2026-11-24, phase 11.7): their result is in R3, bits

@@ -99,6 +99,7 @@ use ic_apid::executor::Request;
 use ic_apid::executor::Submitter;
 use ic_apid::index_scan::ScanRange;
 use ic_apid::instructions::InstructionBuilder;
+use ic_apid::instructions::MemoryWidth;
 use ic_apid::key_op;
 use ic_apid::program::Cmp;
 use ic_apid::program::Cond;
@@ -14004,6 +14005,863 @@ fn like_an_update_is_guarded_by_a_pattern() {
     assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
     assert!(loop_said(said, qe, te), "row {}: {:?} {:?}", id, qe, te);
   }
+}
+
+// ---- Small integers, copies and memory (phases 11.10 to 11.12) ----
+
+/// What the data node says of a place that is not in memory.
+const IC_IT_MEM_PLACE: i32 = 877;
+/// What it says of a register that is NULL or of the wrong kind.
+const IC_IT_MEM_REGISTER: i32 = 878;
+/// What it says of a part of no bytes.
+const IC_IT_MEM_PART: i32 = 875;
+
+/// Make and fill the `mem_api` table: (id, val, w, bin, wide, fix,
+/// big, out, lng). Row 3 is all NULLs.
+fn fill_mem() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.mem_api;
+     CREATE TABLE {db}.mem_api (
+       id INT NOT NULL PRIMARY KEY,
+       val INT, w BIGINT, bin VARBINARY(20), wide VARBINARY(300),
+       fix BINARY(8), big BIGINT UNSIGNED, `out` VARBINARY(40),
+       lng VARBINARY(300)
+     ) ENGINE=NDB;
+     INSERT INTO {db}.mem_api VALUES
+       (1, 16909060, 0, 'abcde', 'Hello, wide world', 'ABCDEFGH',
+        18446744073709551615, 'start', 'New York'),
+       (2, -2, 0, '', '', 'ab', 7, NULL, NULL),
+       (3, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL),
+       (4, 5, 0, x'FF00FE', REPEAT('z', 300), 'abcdefgh', 0, 'x',
+        REPEAT('y', 290));",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Row `id`'s `column` in hexadecimal, `NULL` for a NULL.
+fn mem_hex(column: &str, id: i64) -> String {
+  mysql(&format!(
+    "SELECT IFNULL(HEX(`{}`), 'NULL') FROM {}.mem_api WHERE id = {}",
+    column, IC_IT_DB, id
+  ))
+  .expect("the column")
+  .trim()
+  .to_string()
+}
+
+/// What an update of row `id` by a program came to: w after it, or
+/// the code it failed with.
+struct MemRun<'a> {
+  conn: &'a mut ApidConnection,
+  t: &'a Table,
+  key_rec: &'a Record,
+  guarded: QueryId,
+  w: u32,
+}
+
+impl MemRun<'_> {
+  /// Run `program` on row `id`: Ok if it committed.
+  fn run(&mut self, program: &Arc<Program>, id: i64) -> Result<(), i32> {
+    let query = self.conn.query_mut(self.guarded).expect("the query");
+    query.set_program(Some(program)).expect("the program");
+    let (state, qe, te) = loop_update(
+      self.conn,
+      self.t,
+      self.key_rec,
+      self.guarded,
+      id,
+      AbortOption::Default,
+    );
+    if state == CommitState::Committed {
+      return Ok(());
+    }
+    Err(qe.or(te).map(|e| e.code).unwrap_or(0))
+  }
+
+  /// The instructions of `body`, then w = register 7: w after an
+  /// update of row `id`, or the code it failed with.
+  fn value(
+    &mut self,
+    id: i64,
+    body: &dyn Fn(&mut InstructionBuilder),
+  ) -> Result<Option<i64>, i32> {
+    let mut b = InstructionBuilder::new(&self.t.def);
+    body(&mut b);
+    b.write_column(self.w, 7);
+    b.accept();
+    let program = b.finish().expect("the program");
+    self.run(&program, id)?;
+    let text = mysql(&format!(
+      "SELECT IFNULL(w, 'NULL') FROM {}.mem_api WHERE id = {}",
+      IC_IT_DB, id
+    ))
+    .expect("w");
+    Ok(match text.trim() {
+      "NULL" => None,
+      number => Some(number.parse().expect("a number")),
+    })
+  }
+}
+
+#[test]
+fn reg_a_register_is_copied_and_compared_with_a_small_integer() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_mem().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "mem_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let big = t.def.field_id("big").expect("big");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let mut m = MemRun {
+    conn: &mut conn,
+    t: &t,
+    key_rec: &key_rec,
+    guarded,
+    w,
+  };
+
+  // A copy is the value, a NULL too, and an unsigned one stays so:
+  // row 1's big is the greatest, which a signed column shows as -1.
+  let copied = |column: u32| {
+    move |b: &mut InstructionBuilder| {
+      b.read_column(0, column);
+      b.copy(7, 0);
+    }
+  };
+  assert_eq!(m.value(1, &copied(val)), Ok(Some(16909060)));
+  assert_eq!(m.value(2, &copied(val)), Ok(Some(-2)));
+  assert_eq!(m.value(3, &copied(val)), Ok(None));
+  assert_eq!(m.value(1, &copied(big)), Ok(Some(-1)));
+  // The copy of an unsigned value is unsigned: greater than 63, where
+  // a signed -1 would be less.
+  let kept = |b: &mut InstructionBuilder| {
+    let yes = b.label();
+    let end = b.label();
+    b.read_column(0, big);
+    b.copy(1, 0);
+    b.set_integer(7, 0);
+    b.jump_if_integer(Cmp::Gt, 1, 63, yes);
+    b.jump(end);
+    b.place(yes);
+    b.set_integer(7, 1);
+    b.place(end);
+  };
+  assert_eq!(m.value(1, &kept), Ok(Some(1)));
+
+  // w = 1 where val compares with the integer as asked, else 0. Row
+  // 4's val is 5 and row 2's -2, which is less than 0 as a signed
+  // value is.
+  let compared = |cmp: Cmp, value: u32| {
+    move |b: &mut InstructionBuilder| {
+      let yes = b.label();
+      let end = b.label();
+      b.read_column(0, val);
+      b.set_integer(7, 0);
+      b.jump_if_integer(cmp, 0, value, yes);
+      b.jump(end);
+      b.place(yes);
+      b.set_integer(7, 1);
+      b.place(end);
+    }
+  };
+  let cases: [(i64, Cmp, u32, i64); 16] = [
+    (4, Cmp::Eq, 5, 1),
+    (4, Cmp::Eq, 6, 0),
+    (4, Cmp::Ne, 5, 0),
+    (4, Cmp::Ne, 0, 1),
+    (4, Cmp::Lt, 6, 1),
+    (4, Cmp::Lt, 5, 0),
+    (4, Cmp::Le, 5, 1),
+    (4, Cmp::Le, 4, 0),
+    (4, Cmp::Gt, 4, 1),
+    (4, Cmp::Gt, 5, 0),
+    (4, Cmp::Ge, 5, 1),
+    (4, Cmp::Ge, 63, 0),
+    (2, Cmp::Lt, 0, 1),
+    (2, Cmp::Ge, 0, 0),
+    (1, Cmp::Gt, 63, 1),
+    (1, Cmp::Le, 63, 0),
+  ];
+  for (id, cmp, value, expect) in cases {
+    assert_eq!(
+      m.value(id, &compared(cmp, value)),
+      Ok(Some(expect)),
+      "row {} {:?} {}",
+      id,
+      cmp,
+      value
+    );
+  }
+  // A NULL register compared fails the operation.
+  assert_eq!(m.value(3, &compared(Cmp::Eq, 0)), Err(IC_IT_MEM_REGISTER));
+}
+
+#[test]
+fn mem_columns_are_read_into_memory_and_memory_into_registers() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_mem().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "mem_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let bin = t.def.field_id("bin").expect("bin");
+  let wide = t.def.field_id("wide").expect("wide");
+  let fix = t.def.field_id("fix").expect("fix");
+  let big = t.def.field_id("big").expect("big");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let mut m = MemRun {
+    conn: &mut conn,
+    t: &t,
+    key_rec: &key_rec,
+    guarded,
+    w,
+  };
+  use MemoryWidth::{I64, U16, U32, U8};
+
+  // The size of a column read whole: its bytes with its length bytes,
+  // one for a VARBINARY(20) and two for a VARBINARY(300); NULL for a
+  // NULL column.
+  let size_of = |column: u32| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 0);
+      b.read_column_to_memory(column, 0, 7);
+    }
+  };
+  for (column, id, expect) in [
+    (bin, 1i64, Some(6i64)),
+    (wide, 1, Some(19)),
+    (fix, 1, Some(8)),
+    (val, 1, Some(4)),
+    (big, 1, Some(8)),
+    (bin, 2, Some(1)),
+    (wide, 2, Some(2)),
+    (wide, 4, Some(302)),
+    (bin, 3, None),
+    (val, 3, None),
+  ] {
+    assert_eq!(
+      m.value(id, &size_of(column)),
+      Ok(expect),
+      "column {} of row {}",
+      column,
+      id
+    );
+  }
+
+  // What is read stands 4 bytes after the place asked for: `column`
+  // read to 0, then register 7 = memory at `offset`.
+  let read = |column: u32, width: MemoryWidth, offset: u16| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 0);
+      b.read_column_to_memory(column, 0, 1);
+      b.load(width, 7, offset);
+    }
+  };
+  let abcd = i64::from(u32::from_le_bytes(*b"abcd"));
+  let fixed = i64::from_le_bytes(*b"ABCDEFGH");
+  for (column, width, offset, expect) in [
+    // bin is 05 'abcde': its length byte, then its bytes.
+    (bin, U8, 4u16, 5i64),
+    (bin, U8, 5, 97),
+    (bin, U16, 5, 97 + 98 * 256),
+    (bin, U32, 5, abcd),
+    // wide's two length bytes, 17 and 0.
+    (wide, U16, 4, 17),
+    (wide, U8, 6, i64::from(b'H')),
+    // A fixed column has no length bytes; an integer is its bytes.
+    (fix, I64, 4, fixed),
+    (val, U32, 4, 16909060),
+    (big, I64, 4, -1),
+  ] {
+    assert_eq!(
+      m.value(1, &read(column, width, offset)),
+      Ok(Some(expect)),
+      "column {} at {}",
+      column,
+      offset
+    );
+  }
+  // The same with the place in a register, and a length of two bytes.
+  let read_at = |column: u32, width: MemoryWidth, offset: i64| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 0);
+      b.read_column_to_memory(column, 0, 1);
+      b.set_integer(2, offset);
+      b.load_at(width, 7, 2);
+    }
+  };
+  for (column, width, offset, expect) in [
+    (bin, U8, 5i64, 97i64),
+    (bin, U16, 5, 97 + 98 * 256),
+    (bin, U32, 5, abcd),
+    (fix, I64, 4, fixed),
+  ] {
+    assert_eq!(
+      m.value(1, &read_at(column, width, offset)),
+      Ok(Some(expect))
+    );
+  }
+  let length = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 0);
+    b.read_column_to_memory(wide, 0, 1);
+    b.set_integer(2, 4);
+    b.load_size(7, 2);
+  };
+  assert_eq!(m.value(1, &length), Ok(Some(17)));
+  assert_eq!(m.value(4, &length), Ok(Some(300)));
+
+  // A part of a column: `count` bytes from byte `from` on, the length
+  // bytes being the first; register 7 = the bytes read, or with
+  // `first` the first of them.
+  let part = |column: u32, from: i64, count: i64, first: bool| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 8);
+      b.set_integer(1, from);
+      b.set_integer(2, count);
+      b.read_column_part(column, 0, 1, 2, 7);
+      if first {
+        b.load(U8, 7, 12);
+      }
+    }
+  };
+  for (id, column, from, count, first, expect) in [
+    (1i64, bin, 0i64, 1i64, false, Some(1i64)),
+    (1, bin, 0, 1, true, Some(5)),
+    (1, bin, 1, 3, false, Some(3)),
+    // Fewer where the column ends before; past its end there is
+    // nothing, which the register says as it says a NULL column.
+    (1, bin, 4, 10, false, Some(2)),
+    (1, bin, 6, 4, false, None),
+    (1, bin, 10, 4, false, None),
+    (4, wide, 292, 20, false, Some(10)),
+    // A column of a fixed size gives the bytes asked for.
+    (1, fix, 2, 3, false, Some(3)),
+    (1, fix, 2, 3, true, Some(i64::from(b'C'))),
+    (1, fix, 6, 9, false, Some(2)),
+    (3, bin, 0, 1, false, None),
+  ] {
+    assert_eq!(
+      m.value(id, &part(column, from, count, first)),
+      Ok(expect),
+      "row {} column {} from {} count {}",
+      id,
+      column,
+      from,
+      count
+    );
+  }
+  // A column with length bytes gives as many bytes as asked for, but
+  // on RonDB 26.10.1 its first ones, whatever `from` says (chapter
+  // 05 §9.2). Said here when it is seen, and when it is not.
+  let first = m.value(1, &part(bin, 1, 3, true));
+  match first {
+    Ok(Some(5)) => eprintln!("a part of a VARBINARY: still its first bytes"),
+    Ok(Some(97)) => eprintln!("a part of a VARBINARY: the bytes asked for"),
+    other => panic!("a part of a VARBINARY: {:?}", other),
+  }
+  // A part of no bytes is none, and an integer has no parts.
+  assert_eq!(m.value(1, &part(bin, 0, 0, false)), Err(IC_IT_MEM_PART));
+  assert_eq!(m.value(1, &part(val, 0, 1, false)), Err(IC_IT_MEM_PART));
+
+  // Bytes of the program into memory, and the register that says how
+  // many; then what a load finds there.
+  let copied = |width: Option<MemoryWidth>| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 16);
+      b.copy_to_memory(0, 7, b"hello");
+      if let Some(width) = width {
+        b.load(width, 7, 16);
+      }
+    }
+  };
+  let hell = i64::from(u32::from_le_bytes(*b"hell"));
+  assert_eq!(m.value(1, &copied(None)), Ok(Some(5)));
+  assert_eq!(m.value(1, &copied(Some(U8))), Ok(Some(104)));
+  assert_eq!(m.value(1, &copied(Some(U32))), Ok(Some(hell)));
+  // Two bytes of it zeroed.
+  let zeroed = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 16);
+    b.copy_to_memory(0, 1, b"hello");
+    b.set_integer(1, 2);
+    b.zero_memory(0, 1);
+    b.load(U32, 7, 16);
+  };
+  assert_eq!(m.value(1, &zeroed), Ok(Some(hell & !0xFFFF)));
+
+  // A register into memory and back. 1, 2 and 4 bytes are of an
+  // unsigned register, which a load of such bytes gives; 8 bytes are
+  // of a signed one, which an integer is.
+  let stored = |width: MemoryWidth, at: bool| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 16);
+      b.copy_to_memory(0, 1, b"\xF1\xF2\xF3\xF4");
+      b.set_integer(2, 8);
+      b.zero_memory(0, 2);
+      b.set_integer(0, 16);
+      b.copy_to_memory(0, 1, b"\xF1\xF2\xF3\xF4");
+      b.load(U32, 3, 16);
+      b.set_integer(4, -5);
+      let value = if width == I64 { 4 } else { 3 };
+      if at {
+        b.set_integer(5, 32);
+        b.store_at(width, 5, value);
+      } else {
+        b.store(width, 32, value);
+      }
+      b.set_integer(2, 8);
+      b.set_integer(5, 40);
+      b.zero_memory(5, 2);
+      b.load(I64, 7, 32);
+    }
+  };
+  for at in [false, true] {
+    // Memory at 32 was not zeroed, so only the bytes stored are told.
+    let mask = |bytes: u32| (1i64 << (8 * bytes)) - 1;
+    let low = |r: Result<Option<i64>, i32>, bytes: u32| {
+      r.map(|v| v.map(|v| v & mask(bytes)))
+    };
+    assert_eq!(low(m.value(1, &stored(U8, at)), 1), Ok(Some(0xF1)));
+    assert_eq!(low(m.value(1, &stored(U16, at)), 2), Ok(Some(0xF2F1)));
+    assert_eq!(low(m.value(1, &stored(U32, at)), 4), Ok(Some(0xF4F3_F2F1)));
+    assert_eq!(m.value(1, &stored(I64, at)), Ok(Some(-5)));
+  }
+  // Any register of 8 bytes, signed or unsigned.
+  let any = |unsigned: bool| {
+    move |b: &mut InstructionBuilder| {
+      if unsigned {
+        b.read_column(1, big);
+      } else {
+        b.set_integer(1, -7);
+      }
+      b.store_register(48, 1);
+      b.load(I64, 7, 48);
+    }
+  };
+  assert_eq!(m.value(1, &any(false)), Ok(Some(-7)));
+  assert_eq!(m.value(1, &any(true)), Ok(Some(-1)));
+  // The kind of the register counts: an integer is signed and is not
+  // stored as 1 byte, an unsigned value is not stored as 8, and a
+  // NULL not at all.
+  let wrong = |case: u32| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(7, 0);
+      match case {
+        0 => {
+          b.set_integer(1, 5);
+          b.store(U8, 32, 1);
+        }
+        1 => {
+          b.read_column(1, big);
+          b.store(I64, 32, 1);
+        }
+        2 => {
+          b.set_null(1);
+          b.store_register(32, 1);
+        }
+        _ => {
+          b.set_null(1);
+          b.load_at(U8, 7, 1);
+        }
+      }
+    }
+  };
+  for case in 0..4 {
+    assert_eq!(
+      m.value(1, &wrong(case)),
+      Err(IC_IT_MEM_REGISTER),
+      "case {}",
+      case
+    );
+  }
+  // An integer made unsigned, to be stored as a byte: added to an
+  // unsigned 0, which a load of a zeroed byte gives.
+  let made = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 16);
+    b.set_integer(1, 8);
+    b.zero_memory(0, 1);
+    b.load(U8, 2, 16);
+    b.set_integer(3, 200);
+    b.add(3, 3, 2);
+    b.store(U8, 17, 3);
+    b.load(U16, 7, 16);
+  };
+  assert_eq!(m.value(1, &made), Ok(Some(200 * 256)));
+  // A length of two bytes, written and read back; and none of 0.
+  let sized = |size: i64| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 64);
+      b.set_integer(1, size);
+      b.store_size(0, 1);
+      b.load_size(7, 0);
+    }
+  };
+  assert_eq!(m.value(1, &sized(300)), Ok(Some(300)));
+  assert_eq!(m.value(1, &sized(0)), Err(IC_IT_MEM_PART));
+
+  // Places that are none: one that is no multiple of 4 for a column,
+  // one too near the end for the largest column, and one past the
+  // end.
+  let placed = |at: i64| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, at);
+      b.read_column_to_memory(bin, 0, 7);
+    }
+  };
+  assert_eq!(m.value(1, &placed(32968)), Ok(Some(6)));
+  for at in [2i64, 32972, -4] {
+    assert_eq!(m.value(1, &placed(at)), Err(IC_IT_MEM_PLACE), "at {}", at);
+  }
+  let past = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 70_000);
+    b.load_at(U8, 7, 0);
+  };
+  assert_eq!(m.value(1, &past), Err(IC_IT_MEM_PLACE));
+  let copied_past = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 65_534);
+    b.copy_to_memory(0, 7, b"hello");
+  };
+  assert_eq!(m.value(1, &copied_past), Err(IC_IT_MEM_PLACE));
+}
+
+#[test]
+fn mem_a_loop_adds_the_bytes_and_a_scan_filters_by_one() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_mem().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "mem_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let bin = t.def.field_id("bin").expect("bin");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+
+  // A scan's filter reads memory too: the rows whose bin starts with
+  // an a. An empty bin has its length byte alone, and a NULL none.
+  let mut b = InstructionBuilder::new(&t.def);
+  let no = b.label();
+  let yes = b.label();
+  b.set_integer(0, 0);
+  b.read_column_to_memory(bin, 0, 1);
+  b.jump_if_null(1, no);
+  b.jump_if_integer(Cmp::Lt, 1, 2, no);
+  b.load(MemoryWidth::U8, 2, 5);
+  b.read_input(3, 0);
+  b.jump_if(Cmp::Eq, 2, 3, yes);
+  b.place(no);
+  b.refuse();
+  b.place(yes);
+  b.accept();
+  let filter = b.finish().expect("the filter");
+  assert!(!filter.writes());
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .set_scan_program(scan, Some(&filter))
+    .expect("the filter");
+  let args = ScanArgs::default();
+  for (first, expect) in [(97i64, vec![1i64]), (255, vec![4]), (98, vec![])] {
+    conn.set_scan_input(scan, 0, first).expect("the byte");
+    let (mut ids, _, error) = scan_ids(&mut conn, &t, scan, &args);
+    ids.sort_unstable();
+    assert!(error.is_none(), "{:?}", error);
+    assert_eq!(ids, expect, "first byte {}", first);
+  }
+  conn.free_scan(scan).expect("free the scan");
+
+  // w = the sum of bin's bytes: its length from the length byte, then
+  // a byte for each turn, the place in a register. A NULL bin is
+  // refused.
+  let mut m = MemRun {
+    conn: &mut conn,
+    t: &t,
+    key_rec: &key_rec,
+    guarded,
+    w,
+  };
+  let sum = |b: &mut InstructionBuilder| {
+    let again = b.label();
+    let done = b.label();
+    let no = b.label();
+    let go = b.label();
+    b.set_integer(0, 0);
+    b.read_column_to_memory(bin, 0, 1);
+    b.jump_if_null(1, no);
+    b.jump(go);
+    b.place(no);
+    b.refuse_with(6031);
+    b.place(go);
+    b.load(MemoryWidth::U8, 1, 4);
+    b.set_integer(2, 5);
+    b.add(1, 1, 2);
+    b.set_integer(7, 0);
+    b.place(again);
+    b.jump_if(Cmp::Ge, 2, 1, done);
+    b.load_at(MemoryWidth::U8, 3, 2);
+    b.add(7, 7, 3);
+    b.add_integer(2, 2, 1);
+    b.jump(again);
+    b.place(done);
+  };
+  assert_eq!(m.value(1, &sum), Ok(Some(97 + 98 + 99 + 100 + 101)));
+  assert_eq!(m.value(4, &sum), Ok(Some(255 + 254)));
+  assert_eq!(m.value(2, &sum), Ok(Some(0)));
+  assert_eq!(m.value(3, &sum), Err(6031));
+}
+
+/// What the data node says of an append to a column of a fixed size.
+const IC_IT_MEM_FIXED: i32 = 841;
+/// What it says of more bytes than a column holds.
+const IC_IT_MEM_TOO_BIG: i32 = 842;
+/// What it says of an append of nothing.
+const IC_IT_MEM_NOTHING: i32 = 843;
+
+/// What it says of an append to a NULL column.
+const IC_IT_MEM_NULL: i32 = 829;
+
+/// The bytes in hexadecimal, as MySQL's HEX has them.
+fn hex_of(bytes: &[u8]) -> String {
+  let mut hex = String::new();
+  for byte in bytes {
+    hex.push_str(&format!("{:02X}", byte));
+  }
+  hex
+}
+
+#[test]
+fn mem_columns_are_written_from_memory() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_mem().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "mem_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let bin = t.def.field_id("bin").expect("bin");
+  let wide = t.def.field_id("wide").expect("wide");
+  let fix = t.def.field_id("fix").expect("fix");
+  let out = t.def.field_id("out").expect("out");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let mut m = MemRun {
+    conn: &mut conn,
+    t: &t,
+    key_rec: &key_rec,
+    guarded,
+    w,
+  };
+  // `column` = `bytes`, which stand 4 bytes after the place in
+  // register 0: the place is 16, so they are copied to 20.
+  let write = |column: u32, bytes: &'static [u8]| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 16);
+      b.set_integer(1, 20);
+      b.copy_to_memory(1, 2, bytes);
+      b.write_column_from_memory(column, 0, 2);
+      b.copy(7, 2);
+    }
+  };
+
+  // The bytes are the column's as it is kept: a VARBINARY(40) has a
+  // length byte first, a VARBINARY(300) two, a BINARY(8) and an INT
+  // none. Row 2's out was NULL.
+  assert_eq!(m.value(2, &write(out, b"\x03xyz")), Ok(Some(4)));
+  assert_eq!(mem_hex("out", 2), hex_of(b"xyz"));
+  assert_eq!(m.value(1, &write(out, b"\x00")), Ok(Some(1)));
+  assert_eq!(mem_hex("out", 1), "");
+  assert_eq!(m.value(1, &write(wide, b"\x05\x00hello")), Ok(Some(7)));
+  assert_eq!(mem_hex("wide", 1), hex_of(b"hello"));
+  assert_eq!(m.value(1, &write(fix, b"12345678")), Ok(Some(8)));
+  assert_eq!(mem_hex("fix", 1), hex_of(b"12345678"));
+  assert_eq!(m.value(1, &write(val, b"\x2A\x00\x00\x00")), Ok(Some(4)));
+  assert_eq!(mem_hex("val", 1), "2A");
+  // 40 bytes fill the column, and 41 are too many.
+  const FULL: &[u8; 41] = b"\x280123456789012345678901234567890123456789";
+  const OVER: &[u8; 42] = b"\x2901234567890123456789012345678901234567890";
+  assert_eq!(m.value(1, &write(out, FULL)), Ok(Some(41)));
+  assert_eq!(mem_hex("out", 1), hex_of(&FULL[1..]));
+  assert_eq!(m.value(1, &write(out, OVER)), Err(IC_IT_MEM_TOO_BIG));
+  assert_eq!(mem_hex("out", 1), hex_of(&FULL[1..]));
+
+  // A size of 0 makes the column NULL.
+  let null = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 16);
+    b.set_integer(7, 0);
+    b.write_column_from_memory(out, 0, 7);
+  };
+  assert_eq!(m.value(1, &null), Ok(Some(0)));
+  assert_eq!(mem_hex("out", 1), "NULL");
+
+  // A column copied to another: read to a place, and written from it
+  // with the size the read gave. Row 4's bin is three bytes that are
+  // no characters, and row 3's a NULL, which the copy is made to be.
+  let copy = |b: &mut InstructionBuilder| {
+    let null = b.label();
+    let write = b.label();
+    b.set_integer(0, 0);
+    b.read_column_to_memory(bin, 0, 7);
+    b.jump_if_null(7, null);
+    b.jump(write);
+    b.place(null);
+    b.set_integer(7, 0);
+    b.place(write);
+    b.write_column_from_memory(out, 0, 7);
+  };
+  assert_eq!(m.value(4, &copy), Ok(Some(4)));
+  assert_eq!(mem_hex("out", 4), "FF00FE");
+  assert_eq!(m.value(2, &copy), Ok(Some(1)));
+  assert_eq!(mem_hex("out", 2), "");
+  assert_eq!(m.value(3, &copy), Ok(Some(0)));
+  assert_eq!(mem_hex("out", 3), "NULL");
+
+  // A size that is NULL, and a place that is no multiple of 4.
+  let bad = |place: i64, null: bool| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, place);
+      b.set_integer(7, 1);
+      if null {
+        b.set_null(7);
+      }
+      b.write_column_from_memory(out, 0, 7);
+      b.set_integer(7, 0);
+    }
+  };
+  assert_eq!(m.value(4, &bad(16, true)), Err(IC_IT_MEM_REGISTER));
+  assert_eq!(m.value(4, &bad(18, false)), Err(IC_IT_MEM_PLACE));
+  assert_eq!(mem_hex("out", 4), "FF00FE");
+}
+
+#[test]
+fn mem_bytes_are_appended_to_a_column_and_written_into_one() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_mem().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "mem_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let fix = t.def.field_id("fix").expect("fix");
+  let out = t.def.field_id("out").expect("out");
+  let lng = t.def.field_id("lng").expect("lng");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let mut m = MemRun {
+    conn: &mut conn,
+    t: &t,
+    key_rec: &key_rec,
+    guarded,
+    w,
+  };
+  // `bytes` appended to `column`: they stand 8 bytes after the place
+  // in register 0, length bytes as the column's first.
+  let append = |column: u32, bytes: &'static [u8]| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 0);
+      b.set_integer(1, 8);
+      b.copy_to_memory(1, 7, bytes);
+      b.append_column_from_memory(column, 0, 7);
+    }
+  };
+
+  // Row 1's lng is New York, with two length bytes; its out is start,
+  // with one.
+  let apple = b"\x0F\x00, the Big Apple";
+  assert_eq!(m.value(1, &append(lng, apple)), Ok(Some(17)));
+  assert_eq!(mem_hex("lng", 1), hex_of(b"New York, the Big Apple"));
+  assert_eq!(m.value(1, &append(out, b"\x02!?")), Ok(Some(3)));
+  assert_eq!(mem_hex("out", 1), hex_of(b"start!?"));
+  // Again, on what the first left.
+  assert_eq!(m.value(1, &append(out, b"\x02!?")), Ok(Some(3)));
+  assert_eq!(mem_hex("out", 1), hex_of(b"start!?!?"));
+  // Row 4's lng has 290 bytes of 300, and 10 more fill it. One more
+  // is not tried: RonDB 26.10.1 takes it, the column is then longer
+  // than it may be, and the data node that next reads the row stops,
+  // at a restart too (chapter 05 §9.2). A program is to see that
+  // what it appends fits.
+  assert_eq!(
+    m.value(4, &append(lng, b"\x0A\x000123456789")),
+    Ok(Some(12))
+  );
+  let full = format!("{}{}", hex_of(&[b'y'; 290]), hex_of(b"0123456789"));
+  assert_eq!(mem_hex("lng", 4), full);
+  // A column of a fixed size is not appended to.
+  assert_eq!(m.value(1, &append(fix, b"ab")), Err(IC_IT_MEM_FIXED));
+  // Nothing is not appended.
+  let nothing = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 0);
+    b.set_integer(7, 0);
+    b.append_column_from_memory(out, 0, 7);
+  };
+  assert_eq!(m.value(1, &nothing), Err(IC_IT_MEM_NOTHING));
+  assert_eq!(mem_hex("out", 1), hex_of(b"start!?!?"));
+  // Row 2's lng is NULL, and a NULL is not appended to.
+  assert_eq!(
+    m.value(2, &append(lng, b"\x03\x00abc")),
+    Err(IC_IT_MEM_NULL)
+  );
+  assert_eq!(mem_hex("lng", 2), "NULL");
+
+  // `bytes` written into `column` from its byte `from` on, the
+  // column's length bytes counted in `from`: they stand 8 bytes after
+  // the place, with no length bytes of their own.
+  let patch = |column: u32, from: i64, bytes: &'static [u8]| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 0);
+      b.set_integer(1, 8);
+      b.copy_to_memory(1, 7, bytes);
+      b.set_integer(2, from);
+      b.write_column_part(column, 0, 7, 2);
+    }
+  };
+  // Over the first three bytes of New York, the Big Apple.
+  assert_eq!(m.value(1, &patch(lng, 2, b"Old")), Ok(Some(3)));
+  assert_eq!(mem_hex("lng", 1), hex_of(b"Old York, the Big Apple"));
+  // Over its end, which makes it longer.
+  assert_eq!(m.value(1, &patch(lng, 20, b"Orchard")), Ok(Some(7)));
+  assert_eq!(mem_hex("lng", 1), hex_of(b"Old York, the Big Orchard"));
+  // Into a NULL column is not tried: on RonDB 26.10.1 both data
+  // nodes stop at the commit (chapter 05 §9.2).
+  // A column of a fixed size is not written into so.
+  assert_eq!(m.value(1, &patch(fix, 0, b"ab")), Err(IC_IT_MEM_FIXED));
 }
 
 // ---- AUTO_INCREMENT (phase 9.2a) ----

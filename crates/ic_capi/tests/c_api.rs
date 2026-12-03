@@ -2197,6 +2197,124 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
       ));
       assert_eq!(seen_sql, Some(after.to_string()));
     }
+    // Memory, by instructions. Row 3's tag is tag3, kept as a length
+    // byte and four characters, which a read puts 4 bytes after its
+    // place: the 3 is at 8. It is copied, stored and loaded again, and
+    // with the tag's size, 5, written into val as four bytes; then !?
+    // is appended to the tag.
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let yes = ic_instructions_label(steps);
+    assert_eq!(ic_instructions_set_integer(steps, 0, 0), 0);
+    assert_eq!(ic_instructions_read_column_to_memory(steps, tag, 0, 1), 0);
+    assert_eq!(ic_instructions_load(steps, IC_MEMORY_U8, 2, 8), 0);
+    let ret = ic_instructions_jump_if_integer(steps, IC_CMP_GT, 2, 50, yes);
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_refuse(steps), 0);
+    assert_eq!(ic_instructions_place(steps, yes), 0);
+    assert_eq!(ic_instructions_copy(steps, 3, 2), 0);
+    assert_eq!(ic_instructions_store(steps, IC_MEMORY_U8, 100, 3), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 4, 100), 0);
+    assert_eq!(ic_instructions_load_at(steps, IC_MEMORY_U8, 5, 4), 0);
+    assert_eq!(ic_instructions_store_at(steps, IC_MEMORY_U8, 4, 5), 0);
+    assert_eq!(ic_instructions_store_register(steps, 104, 1), 0);
+    assert_eq!(ic_instructions_load(steps, IC_MEMORY_I64, 6, 104), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 4, 112), 0);
+    assert_eq!(ic_instructions_store_size(steps, 4, 6), 0);
+    assert_eq!(ic_instructions_load_size(steps, 6, 4), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 7, 2), 0);
+    assert_eq!(ic_instructions_zero_memory(steps, 4, 7), 0);
+    // 51 and 5 are 56: one byte of val, the others zeroed.
+    assert_eq!(ic_instructions_add(steps, 5, 5, 6), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 4, 48), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 6, 8), 0);
+    assert_eq!(ic_instructions_zero_memory(steps, 4, 6), 0);
+    assert_eq!(ic_instructions_store(steps, IC_MEMORY_U8, 52, 5), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 6, 4), 0);
+    assert_eq!(
+      ic_instructions_write_column_from_memory(steps, val, 4, 6),
+      0
+    );
+    // A part of the tag: its first two bytes.
+    assert_eq!(ic_instructions_set_integer(steps, 4, 200), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 6, 0), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 7, 2), 0);
+    assert_eq!(ic_instructions_read_column_part(steps, tag, 4, 6, 7, 7), 0);
+    // The append: a length byte and the two characters, 8 bytes after
+    // the place.
+    let more = b"\x02!?";
+    assert_eq!(ic_instructions_set_integer(steps, 4, 16), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 7, 24), 0);
+    let ret =
+      ic_instructions_copy_to_memory(steps, 7, 6, more.as_ptr(), more.len());
+    assert_eq!(ret, 0);
+    assert_eq!(
+      ic_instructions_append_column_from_memory(steps, tag, 4, 6),
+      0
+    );
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut memory: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut memory);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert!(ic_program_writes(memory));
+    // No bytes, an unknown width and an integer too great for the
+    // instruction.
+    assert_eq!(
+      ic_instructions_copy_to_memory(steps, 7, 6, std::ptr::null(), 0),
+      IC_ERROR_NULL_POINTER
+    );
+    assert_eq!(ic_instructions_load(steps, 9, 0, 0), 0);
+    let ret = ic_instructions_finish(steps, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_instructions_free(steps);
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let to = ic_instructions_label(steps);
+    let ret = ic_instructions_jump_if_integer(steps, IC_CMP_EQ, 0, 64, to);
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_place(steps, to), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let ret = ic_instructions_finish(steps, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_instructions_free(steps);
+    // A T written over the tag's first character, which is its byte 1.
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let over = b"T";
+    assert_eq!(ic_instructions_set_integer(steps, 4, 32), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 7, 40), 0);
+    let ret =
+      ic_instructions_copy_to_memory(steps, 7, 6, over.as_ptr(), over.len());
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_set_integer(steps, 7, 1), 0);
+    assert_eq!(ic_instructions_write_column_part(steps, tag, 4, 6, 7), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut patch: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut patch);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    ic_instructions_free(steps);
+    for (program, after) in [(memory, "56\ttag3!?"), (patch, "56\tTag3!?")] {
+      assert_eq!(ic_apid_query_set_program(conn, query, program), 0);
+      let hint = ic_apid_conn_hint_for_key(conn, table, key_rec, key, len);
+      let mut trans: IcTransId = 0;
+      assert_eq!(
+        ic_apid_conn_start_transaction(conn, hint, table, &mut trans),
+        0
+      );
+      let ret = ic_apid_conn_write_key(conn, query, trans, &write);
+      assert_eq!(ret, 0, "define: {}", message(ret));
+      assert_eq!(ic_apid_conn_commit_transaction(conn, trans), 0);
+      let state = finish(conn, trans);
+      let said = ic_apid_query_error(conn, query);
+      assert_eq!(state, IC_COMMIT_STATE_COMMITTED, "{}", said);
+      let mut done: IcQueryId = 0;
+      while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
+      assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+      let seen_sql = mysql(&format!(
+        "SELECT val, tag FROM {}.capi_prog WHERE id = 3",
+        IC_IT_DB
+      ));
+      assert_eq!(seen_sql, Some(after.to_string()));
+    }
+    ic_program_free(patch);
+    ic_program_free(memory);
     assert_eq!(ic_apid_query_set_program(conn, query, checks), 0);
     ic_program_free(math_steps);
     ic_program_free(math);

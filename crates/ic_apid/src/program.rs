@@ -2786,6 +2786,12 @@ mod tests {
     inputs: &[i64; 16],
   ) -> Result<(Option<u32>, Writes), String> {
     let mut regs: [Option<i64>; 8] = [None; 8];
+    // True for a register whose value is unsigned: one loaded from 1,
+    // 2 or 4 bytes of memory, and what is worked out from one where it
+    // is not below 0. A column is read as signed here.
+    let mut uns: [bool; 8] = [false; 8];
+    // The memory, zeroed, which the data node's is not.
+    let mut mem: Vec<u8> = vec![0u8; 65_536];
     let mut writes: Writes = Vec::new();
     let mut pc: usize = 0;
     let mut steps: u32 = 0;
@@ -2814,6 +2820,7 @@ mod tests {
       match insn {
         1 => {
           regs[r1] = row[field as usize];
+          uns[r1] = false;
           pc += 1;
         }
         2 => {
@@ -2822,34 +2829,42 @@ mod tests {
         }
         3 => {
           regs[r1] = None;
+          uns[r1] = false;
           pc += 1;
         }
         4 => {
           regs[r1] = Some(field as i64);
+          uns[r1] = false;
           pc += 1;
         }
         5 => {
           regs[r1] = Some(words[pc + 1] as i64);
+          uns[r1] = false;
           pc += 2;
         }
         6 => {
           let value = words[pc + 1] as u64 | ((words[pc + 2] as u64) << 32);
           regs[r1] = Some(value as i64);
+          uns[r1] = false;
           pc += 3;
         }
         7 | 8 => {
+          let either = uns[r1] || uns[r2];
           regs[r4] = match (regs[r1], regs[r2]) {
             (Some(a), Some(b)) => Some(sum_op(insn == 7, a, b)?),
             _ => None,
           };
+          uns[r4] = either && regs[r4].is_some_and(|v| v >= 0);
           pc += 1;
         }
         71 | 72 => {
           let k = field as i64;
+          let was = uns[r1];
           regs[r3] = match regs[r1] {
             Some(a) => Some(sum_op(insn == 71, a, k)?),
             None => None,
           };
+          uns[r3] = was && regs[r3].is_some_and(|v| v >= 0);
           pc += 1;
         }
         9 => pc = target,
@@ -2915,10 +2930,12 @@ mod tests {
           } else {
             regs[r2]
           };
+          let either = uns[r1] || (insn < 64 && uns[r2]);
           regs[r3] = match (regs[r1], second) {
             (Some(a), Some(b)) => Some(bit_op(insn & 63, a, b)?),
             _ => None,
           };
+          uns[r3] = either;
           pc += 1;
         }
         30 | 31 | 35 | 94 | 95 | 99 => {
@@ -2927,23 +2944,136 @@ mod tests {
           } else {
             regs[r2]
           };
+          let either = uns[r1] || (insn < 64 && uns[r2]);
           regs[r3] = match (regs[r1], second) {
             (Some(a), Some(b)) => Some(math_op(insn & 63, a, b)?),
             _ => None,
           };
+          uns[r3] = either && regs[r3].is_some_and(|v| v >= 0);
           pc += 1;
         }
         36 => {
           regs[r3] = regs[r1].map(|a| !a);
+          uns[r3] = uns[r1];
+          pc += 1;
+        }
+        76..=81 => {
+          let a = match regs[r1] {
+            Some(a) => a,
+            None => return Err("878".to_string()),
+          };
+          // The integer of bits 9 to 14, and an unsigned register
+          // compared as one.
+          let k = ((w >> 9) & 0x3F) as i64;
+          let jumps = if uns[r1] && a < 0 {
+            matches!(insn - 76, 1 | 4 | 5)
+          } else {
+            holds(insn - 76, a, k)
+          };
+          if jumps {
+            pc = target;
+          } else {
+            pc += 1;
+          }
+        }
+        49..=52 | 113..=116 => {
+          // The place in the field and the value in R1, or the place
+          // in R1 and the value in R2.
+          let (at, dest) = if insn >= 64 {
+            (regs[r1].ok_or("878")?, r2)
+          } else {
+            (field as i64, r1)
+          };
+          let bytes = 1usize << ((insn & 63) - 49);
+          let place = place_of(at, bytes)?;
+          let mut le = [0u8; 8];
+          le[..bytes].copy_from_slice(&mem[place..place + bytes]);
+          regs[dest] = Some(i64::from_le_bytes(le));
+          uns[dest] = bytes < 8;
+          pc += 1;
+        }
+        53..=56 | 117..=120 => {
+          let (at, signed) = if insn >= 64 {
+            (regs[r2].ok_or("878")?, (insn & 63) == 56)
+          } else {
+            (field as i64, insn == 56)
+          };
+          // 1, 2 and 4 bytes are of an unsigned register, 8 of a
+          // signed one.
+          let value = match regs[r1] {
+            Some(value) if uns[r1] != signed => value,
+            _ => return Err("878".to_string()),
+          };
+          let bytes = 1usize << ((insn & 63) - 53);
+          let place = place_of(at, bytes)?;
+          mem[place..place + bytes]
+            .copy_from_slice(&value.to_le_bytes()[..bytes]);
+          pc += 1;
+        }
+        62 => {
+          let value = regs[r1].ok_or("878")?;
+          let place = place_of(field as i64, 8)?;
+          mem[place..place + 8].copy_from_slice(&value.to_le_bytes());
+          pc += 1;
+        }
+        59 => {
+          let size = field as usize;
+          let place = place_of(regs[r1].ok_or("878")?, size.div_ceil(4) * 4)?;
+          let mut i: usize = 0;
+          while i < size {
+            let word = words[pc + 1 + i / 4].to_ne_bytes();
+            mem[place + i] = word[i % 4];
+            i += 1;
+          }
+          regs[r2] = Some(size as i64);
+          uns[r2] = false;
+          pc += 1 + size.div_ceil(4);
+        }
+        60 => {
+          let place = place_of(regs[r1].ok_or("878")?, 2)?;
+          let size = mem[place] as i64 + 256 * mem[place + 1] as i64;
+          regs[r2] = Some(size);
+          uns[r2] = false;
+          pc += 1;
+        }
+        124 => {
+          let at = regs[r1].ok_or("878")?;
+          let size = regs[r2].ok_or("878")?;
+          let place = place_of(at, 2)?;
+          if size <= 0 || size >= 32_632 {
+            return Err("875".to_string());
+          }
+          mem[place] = size as u8;
+          mem[place + 1] = (size >> 8) as u8;
+          pc += 1;
+        }
+        125 => {
+          let at = regs[r1].ok_or("878")?;
+          let size = regs[r2].ok_or("878")?;
+          if size < 0 {
+            return Err("877".to_string());
+          }
+          let place = place_of(at, size as usize)?;
+          mem[place..place + size as usize].fill(0);
           pc += 1;
         }
         121 => {
           regs[r1] = Some(inputs[field as usize]);
+          uns[r1] = false;
           pc += 1;
         }
         _ => return Err(format!("instruction {}", insn)),
       }
     }
+  }
+
+  /// The place `at` in memory, for `bytes` bytes; a place that is none
+  /// is the data node's error.
+  fn place_of(at: i64, bytes: usize) -> Result<usize, String> {
+    if at < 0 || at as usize + bytes > 65_536 {
+      return Err("877".to_string());
+    }
+    Ok(at as usize)
   }
 
   /// Bitwise instruction `insn` of `a` and `b`, both signed: a shift

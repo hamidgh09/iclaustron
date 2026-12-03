@@ -56,6 +56,7 @@ use ic_signals::interp::BitOp;
 use ic_signals::interp::ColumnCmp;
 use ic_signals::interp::Label as Place;
 use ic_signals::interp::MathOp;
+use ic_signals::interp::MemWidth;
 use ic_signals::interp::NullRule;
 use ic_signals::interp::ProgramWriter;
 use ic_signals::table_props;
@@ -96,6 +97,34 @@ impl Label {
     self.0
   }
 }
+
+/// How many bytes of memory go to or from a register, and how they
+/// are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryWidth {
+  /// One byte, unsigned.
+  U8,
+  /// Two bytes, unsigned, the low one first.
+  U16,
+  /// Four bytes, unsigned.
+  U32,
+  /// Eight bytes, signed.
+  I64,
+}
+
+impl MemoryWidth {
+  fn mem_width(self) -> MemWidth {
+    match self {
+      MemoryWidth::U8 => MemWidth::U8,
+      MemoryWidth::U16 => MemWidth::U16,
+      MemoryWidth::U32 => MemWidth::U32,
+      MemoryWidth::I64 => MemWidth::I64,
+    }
+  }
+}
+
+/// The bytes of memory a program has, numbered from 0.
+pub const IC_PROGRAM_MEMORY: u32 = interp::IC_MAX_MEMORY + 1;
 
 /// The registers a program has, numbered from 0.
 pub const IC_PROGRAM_REGISTERS: u32 = interp::IC_INTERP_REGISTERS;
@@ -271,6 +300,11 @@ impl InstructionBuilder {
     self.ended = false;
   }
 
+  /// R`dest` = R`src`, NULL too, and unsigned if it is.
+  pub fn copy(&mut self, dest: u32, src: u32) {
+    self.add_integer(dest, src, 0);
+  }
+
   /// R`dest` = R`a` × R`b`; NULL if either is. A product that does
   /// not fit 64 bits fails the program (854).
   pub fn multiply(&mut self, dest: u32, a: u32, b: u32) {
@@ -443,6 +477,25 @@ impl InstructionBuilder {
     self.ended = false;
   }
 
+  /// Jump to `to` if R`reg` compares with `value`, 0 to 63, as `cmp`
+  /// says, in one instruction; else go on. A NULL register fails the
+  /// program (878).
+  pub fn jump_if_integer(&mut self, cmp: Cmp, reg: u32, value: u32, to: Label) {
+    if !self.check_reg(reg) {
+      return;
+    }
+    if value > interp::IC_MAX_JUMP_IMM {
+      self.fail(err::IC_ERROR_BAD_PROGRAM);
+      return;
+    }
+    let to = match self.check_jump(to) {
+      Some(to) => to,
+      None => return,
+    };
+    self.w.jump_if_imm(cmp.reg_cmp(), reg, value, to);
+    self.ended = false;
+  }
+
   /// Jump to `to` if R`reg` is NULL, else go on.
   pub fn jump_if_null(&mut self, reg: u32, to: Label) {
     if !self.check_reg(reg) {
@@ -577,6 +630,230 @@ impl InstructionBuilder {
       own_codes: self.own_codes,
       uses_disk: self.uses_disk,
     })))
+  }
+
+  /// `column`, whole, into memory at R`at`; R`size` = its bytes, NULL
+  /// for a NULL column. The bytes are the column's as the data node
+  /// keeps them, its one or two length bytes first where it has them,
+  /// and they stand 4 bytes after R`at`: the 4 before them are the
+  /// data node's. R`at` is a multiple of 4.
+  pub fn read_column_to_memory(&mut self, column: u32, at: u32, size: u32) {
+    if !self.check_reg(at) || !self.check_reg(size) {
+      return;
+    }
+    if !self.check_any_column(column) {
+      return;
+    }
+    self.w.read_column_to_memory(column, at, size);
+    self.ended = false;
+  }
+
+  /// R`count` bytes of `column`, from its byte R`from` on, into memory
+  /// 4 bytes after R`at`; R`size` = the bytes read, fewer where the
+  /// column ends before, and NULL for a NULL column and where R`from`
+  /// is past the column's end. The column's length bytes are its first
+  /// bytes. R`count` is 1 or more, and the column one of bytes or of
+  /// characters, not an integer (875 otherwise).
+  ///
+  /// RonDB 26.10.1 reads a column with length bytes from its first
+  /// byte whatever R`from` says, while R`size` is as it should be: only
+  /// a column of a fixed size gives the part asked for.
+  pub fn read_column_part(
+    &mut self,
+    column: u32,
+    at: u32,
+    from: u32,
+    count: u32,
+    size: u32,
+  ) {
+    if !self.check_reg(at) || !self.check_reg(from) {
+      return;
+    }
+    if !self.check_reg(count) || !self.check_reg(size) {
+      return;
+    }
+    if column > interp::IC_MAX_PART_COLUMN {
+      self.fail(err::IC_ERROR_NOT_SUPPORTED);
+      return;
+    }
+    if !self.check_any_column(column) {
+      return;
+    }
+    self.w.read_column_part(column, at, from, count, size);
+    self.ended = false;
+  }
+
+  /// R`dest` = the bytes of memory at `offset`, as `width` says: 1, 2
+  /// or 4 bytes give an unsigned value, 8 a signed one.
+  pub fn load(&mut self, width: MemoryWidth, dest: u32, offset: u16) {
+    if !self.check_reg(dest) {
+      return;
+    }
+    self.w.load(width.mem_width(), dest, offset);
+    self.ended = false;
+  }
+
+  /// R`dest` = the bytes of memory at R`at`, as `width` says.
+  pub fn load_at(&mut self, width: MemoryWidth, dest: u32, at: u32) {
+    if !self.check_reg(dest) || !self.check_reg(at) {
+      return;
+    }
+    self.w.load_at(width.mem_width(), dest, at);
+    self.ended = false;
+  }
+
+  /// Memory at `offset` = R`src`, as many bytes as `width` says. 1, 2
+  /// and 4 bytes are of an unsigned register and 8 of a signed one:
+  /// another kind, and a NULL, fail the program (878).
+  pub fn store(&mut self, width: MemoryWidth, offset: u16, src: u32) {
+    if !self.check_reg(src) {
+      return;
+    }
+    self.w.store(width.mem_width(), offset, src);
+    self.ended = false;
+  }
+
+  /// Memory at R`at` = R`src`, as [`store`](Self::store) has it.
+  pub fn store_at(&mut self, width: MemoryWidth, at: u32, src: u32) {
+    if !self.check_reg(src) || !self.check_reg(at) {
+      return;
+    }
+    self.w.store_at(width.mem_width(), at, src);
+    self.ended = false;
+  }
+
+  /// The 8 bytes of memory at `offset` = R`src`, signed or unsigned; a
+  /// NULL fails the program (878).
+  pub fn store_register(&mut self, offset: u16, src: u32) {
+    if !self.check_reg(src) {
+      return;
+    }
+    self.w.store_register(offset, src);
+    self.ended = false;
+  }
+
+  /// `bytes` into memory at R`at`; R`size` = their number. 1 to 32 632
+  /// bytes, which go in the program.
+  pub fn copy_to_memory(&mut self, at: u32, size: u32, bytes: &[u8]) {
+    if !self.check_reg(at) || !self.check_reg(size) {
+      return;
+    }
+    let most = interp::IC_MAX_MEMORY_COPY as usize;
+    if bytes.is_empty() || bytes.len() > most {
+      self.fail(err::IC_ERROR_VALUE_TOO_LONG);
+      return;
+    }
+    self.w.copy_to_memory(at, size, bytes);
+    self.ended = false;
+  }
+
+  /// R`size` bytes of memory at R`at` = 0.
+  pub fn zero_memory(&mut self, at: u32, size: u32) {
+    if !self.check_reg(at) || !self.check_reg(size) {
+      return;
+    }
+    self.w.zero_memory(at, size);
+    self.ended = false;
+  }
+
+  /// R`dest` = the two bytes of memory at R`at` as a length, the low
+  /// one first: what a column of two length bytes starts with.
+  pub fn load_size(&mut self, dest: u32, at: u32) {
+    if !self.check_reg(dest) || !self.check_reg(at) {
+      return;
+    }
+    self.w.load_size(dest, at);
+    self.ended = false;
+  }
+
+  /// The two bytes of memory at R`at` = R`size` as a length, 1 or
+  /// more, whatever the register's kind.
+  pub fn store_size(&mut self, at: u32, size: u32) {
+    if !self.check_reg(at) || !self.check_reg(size) {
+      return;
+    }
+    self.w.store_size(at, size);
+    self.ended = false;
+  }
+
+  /// `column` = R`size` bytes of memory, which stand 4 bytes after
+  /// R`at` and are the column's as the data node keeps them, the
+  /// length bytes first where it has them. The 4 bytes at R`at` are
+  /// the data node's, and written over. A size of 0 makes the column
+  /// NULL. R`at` is a multiple of 4. On an update only.
+  pub fn write_column_from_memory(&mut self, column: u32, at: u32, size: u32) {
+    if !self.check_memory_write(column, at, size) {
+      return;
+    }
+    self.w.write_column_from_memory(column, at, size);
+    self.writes = true;
+    self.ended = false;
+  }
+
+  /// R`size` bytes of memory, 8 bytes after R`at`, appended to
+  /// `column`, one with length bytes: the bytes are length bytes as
+  /// the column's and then what is appended, and R`size` counts both.
+  /// The 8 bytes at R`at` are the data node's. On an update only. A
+  /// NULL column is not appended to (829), nor nothing (843), nor a
+  /// column of a fixed size (841).
+  ///
+  /// **What is appended must fit the column.** RonDB 26.10.1 takes an
+  /// append that makes the column longer than it may be, and the data
+  /// node that next reads the row stops, at a restart too. The
+  /// program is to see that it fits: the column's length is in its
+  /// length bytes ([`read_column_to_memory`](Self::read_column_to_memory)).
+  pub fn append_column_from_memory(&mut self, column: u32, at: u32, size: u32) {
+    if !self.check_memory_write(column, at, size) {
+      return;
+    }
+    self.w.append_column_from_memory(column, at, size);
+    self.writes = true;
+    self.ended = false;
+  }
+
+  /// R`size` bytes of memory, 8 bytes after R`at` and with no length
+  /// bytes of their own, written into `column` from its byte R`from`
+  /// on, the column's length bytes counted in R`from`; the column
+  /// grows to hold them, to its size at most (842). One with length
+  /// bytes (841), on an update only. The 8 bytes at R`at` are the data
+  /// node's.
+  ///
+  /// **The column must not be NULL.** RonDB 26.10.1 stops its data
+  /// nodes at the commit of such a write. The program is to test for
+  /// it first, and write the column whole where it is
+  /// ([`write_column_from_memory`](Self::write_column_from_memory)).
+  pub fn write_column_part(
+    &mut self,
+    column: u32,
+    at: u32,
+    size: u32,
+    from: u32,
+  ) {
+    if !self.check_reg(from) || !self.check_memory_write(column, at, size) {
+      return;
+    }
+    self.w.write_column_part(column, at, size, from);
+    self.writes = true;
+    self.ended = false;
+  }
+
+  /// The registers and the column of a write from memory.
+  fn check_memory_write(&mut self, column: u32, at: u32, size: u32) -> bool {
+    self.check_reg(at) && self.check_reg(size) && self.check_any_column(column)
+  }
+
+  /// A column the table has, of any kind.
+  fn check_any_column(&mut self, column: u32) -> bool {
+    match self.table.field(column) {
+      Some(attr) => {
+        self.uses_disk |= attr.storage_kind == table_props::IC_STORAGE_DISK;
+        true
+      }
+      None => {
+        self.fail(err::IC_ERROR_NO_SUCH_FIELD);
+        false
+      }
+    }
   }
 
   /// The writer's label behind `label`, if it is this builder's: its
@@ -999,6 +1276,352 @@ mod tests {
         b.accept();
       }),
       err::IC_ERROR_BAD_PROGRAM
+    );
+  }
+
+  /// The instructions of `write`, then w = register 7, run on a row
+  /// whose val and n are given: w, or the model's error.
+  fn w_of(
+    write: &dyn Fn(&mut InstructionBuilder),
+    val: Option<i64>,
+    n: i64,
+  ) -> Result<Option<i64>, String> {
+    let mut b = InstructionBuilder::new(&test_table());
+    write(&mut b);
+    b.write_column(W, 7);
+    b.accept();
+    let p = b.finish().expect("finish");
+    let row = [Some(1), val, None, None, None, Some(n), None];
+    run_model_code(p.words(), &row, &[0i64; 16]).map(|(_, w)| w[0].1)
+  }
+
+  #[test]
+  fn a_register_is_copied_and_compared_with_a_small_integer() {
+    // A copy is an addition of 0, in one word; a NULL stays one.
+    let mut b = InstructionBuilder::new(&test_table());
+    b.copy(3, 5);
+    b.accept();
+    let p = b.finish().expect("finish");
+    assert_eq!(p.words()[0], 0x8000 | 7 | (5 << 6) | (3 << 12));
+    let copied = |b: &mut InstructionBuilder| {
+      b.read_column(0, VAL);
+      b.copy(7, 0);
+    };
+    assert_eq!(w_of(&copied, Some(-9), 0), Ok(Some(-9)));
+    assert_eq!(w_of(&copied, None, 0), Ok(None));
+
+    // w = 1 where val compares with the integer, else 0.
+    let compared = |cmp: Cmp, value: u32| {
+      move |b: &mut InstructionBuilder| {
+        let yes = b.label();
+        let end = b.label();
+        b.read_column(0, VAL);
+        b.set_integer(7, 0);
+        b.jump_if_integer(cmp, 0, value, yes);
+        b.jump(end);
+        b.place(yes);
+        b.set_integer(7, 1);
+        b.place(end);
+      }
+    };
+    for (val, cmp, value, expect) in [
+      (5i64, Cmp::Eq, 5u32, 1i64),
+      (5, Cmp::Eq, 6, 0),
+      (5, Cmp::Ne, 5, 0),
+      (5, Cmp::Ne, 6, 1),
+      (5, Cmp::Lt, 6, 1),
+      (5, Cmp::Lt, 5, 0),
+      (5, Cmp::Le, 5, 1),
+      (5, Cmp::Le, 4, 0),
+      (5, Cmp::Gt, 4, 1),
+      (5, Cmp::Gt, 5, 0),
+      (5, Cmp::Ge, 5, 1),
+      (5, Cmp::Ge, 63, 0),
+      (63, Cmp::Eq, 63, 1),
+      (-2, Cmp::Lt, 0, 1),
+      (-2, Cmp::Ge, 0, 0),
+    ] {
+      assert_eq!(
+        w_of(&compared(cmp, value), Some(val), 0),
+        Ok(Some(expect)),
+        "{} {:?} {}",
+        val,
+        cmp,
+        value
+      );
+    }
+    assert_eq!(w_of(&compared(Cmp::Eq, 0), None, 0), Err("878".to_string()));
+    // An integer above 63 has no place in the instruction.
+    assert_eq!(
+      refused(|b| {
+        let to = b.label();
+        b.jump_if_integer(Cmp::Eq, 0, 64, to);
+        b.place(to);
+        b.accept();
+      }),
+      err::IC_ERROR_BAD_PROGRAM
+    );
+    assert_eq!(
+      refused(|b| {
+        let to = b.label();
+        b.jump_if_integer(Cmp::Eq, 8, 1, to);
+        b.place(to);
+        b.accept();
+      }),
+      err::IC_ERROR_BAD_PROGRAM
+    );
+  }
+
+  #[test]
+  fn memory_is_loaded_and_stored_on_the_model() {
+    use MemoryWidth::{I64, U16, U32, U8};
+    // Bytes of the program, and what each width finds of them.
+    let loaded = |width: MemoryWidth, at: bool| {
+      move |b: &mut InstructionBuilder| {
+        b.set_integer(0, 16);
+        b.copy_to_memory(0, 1, b"\xF1\xF2\xF3\xF4\xF5\xF6\xF7\xF8\xF9");
+        if at {
+          b.set_integer(2, 17);
+          b.load_at(width, 7, 2);
+        } else {
+          b.load(width, 7, 16);
+        }
+      }
+    };
+    let whole = i64::from_le_bytes(*b"\xF1\xF2\xF3\xF4\xF5\xF6\xF7\xF8");
+    let next = i64::from_le_bytes(*b"\xF2\xF3\xF4\xF5\xF6\xF7\xF8\xF9");
+    assert_eq!(w_of(&loaded(U8, false), None, 0), Ok(Some(0xF1)));
+    assert_eq!(w_of(&loaded(U16, false), None, 0), Ok(Some(0xF2F1)));
+    assert_eq!(w_of(&loaded(U32, false), None, 0), Ok(Some(0xF4F3_F2F1)));
+    assert_eq!(w_of(&loaded(I64, false), None, 0), Ok(Some(whole)));
+    assert_eq!(w_of(&loaded(U8, true), None, 0), Ok(Some(0xF2)));
+    assert_eq!(w_of(&loaded(U16, true), None, 0), Ok(Some(0xF3F2)));
+    assert_eq!(w_of(&loaded(U32, true), None, 0), Ok(Some(0xF5F4_F3F2)));
+    assert_eq!(w_of(&loaded(I64, true), None, 0), Ok(Some(next)));
+    // The register that says how many bytes were copied.
+    let counted = |b: &mut InstructionBuilder| {
+      b.set_integer(0, 16);
+      b.copy_to_memory(0, 7, b"hello");
+    };
+    assert_eq!(w_of(&counted, None, 0), Ok(Some(5)));
+
+    // A register stored and loaded again: 1, 2 and 4 bytes of an
+    // unsigned one, which a load gives, and 8 of a signed one.
+    let stored = |width: MemoryWidth, at: bool| {
+      move |b: &mut InstructionBuilder| {
+        b.set_integer(0, 16);
+        b.copy_to_memory(0, 1, b"\xF1\xF2\xF3\xF4");
+        b.load(U32, 3, 16);
+        b.set_integer(4, -5);
+        let value = if width == I64 { 4 } else { 3 };
+        if at {
+          b.set_integer(5, 32);
+          b.store_at(width, 5, value);
+        } else {
+          b.store(width, 32, value);
+        }
+        b.load(I64, 7, 32);
+      }
+    };
+    for at in [false, true] {
+      assert_eq!(w_of(&stored(U8, at), None, 0), Ok(Some(0xF1)));
+      assert_eq!(w_of(&stored(U16, at), None, 0), Ok(Some(0xF2F1)));
+      assert_eq!(w_of(&stored(U32, at), None, 0), Ok(Some(0xF4F3_F2F1)));
+      assert_eq!(w_of(&stored(I64, at), None, 0), Ok(Some(-5)));
+    }
+    // The register's kind counts, and a NULL is not stored.
+    let wrong = |case: u32| {
+      move |b: &mut InstructionBuilder| {
+        b.set_integer(0, 16);
+        b.copy_to_memory(0, 1, b"\x07");
+        b.set_integer(7, 0);
+        match case {
+          0 => {
+            b.set_integer(1, 5);
+            b.store(U8, 32, 1);
+          }
+          1 => {
+            b.load(U8, 1, 16);
+            b.store(I64, 32, 1);
+          }
+          2 => {
+            b.set_null(1);
+            b.store_register(32, 1);
+          }
+          3 => {
+            b.set_null(1);
+            b.load_at(U8, 7, 1);
+          }
+          _ => {
+            b.set_integer(1, 5);
+            b.set_integer(2, 32);
+            b.store_at(U16, 2, 1);
+          }
+        }
+      }
+    };
+    for case in 0..5 {
+      assert_eq!(
+        w_of(&wrong(case), None, 0),
+        Err("878".to_string()),
+        "case {}",
+        case
+      );
+    }
+    // Any register of 8 bytes; an integer made unsigned by a sum with
+    // an unsigned 0 and stored as a byte; bytes zeroed; a length.
+    let any = |b: &mut InstructionBuilder| {
+      b.set_integer(1, -7);
+      b.store_register(48, 1);
+      b.load(I64, 7, 48);
+    };
+    assert_eq!(w_of(&any, None, 0), Ok(Some(-7)));
+    let made = |b: &mut InstructionBuilder| {
+      b.load(U8, 2, 16);
+      b.set_integer(3, 200);
+      b.add(3, 3, 2);
+      b.store(U8, 17, 3);
+      b.load(U16, 7, 16);
+    };
+    assert_eq!(w_of(&made, None, 0), Ok(Some(200 * 256)));
+    let zeroed = |b: &mut InstructionBuilder| {
+      b.set_integer(0, 16);
+      b.copy_to_memory(0, 1, b"hello");
+      b.set_integer(1, 2);
+      b.zero_memory(0, 1);
+      b.load(U32, 7, 16);
+    };
+    let hell = i64::from(u32::from_le_bytes(*b"hell"));
+    assert_eq!(w_of(&zeroed, None, 0), Ok(Some(hell & !0xFFFF)));
+    let sized = |size: i64| {
+      move |b: &mut InstructionBuilder| {
+        b.set_integer(0, 64);
+        b.set_integer(1, size);
+        b.store_size(0, 1);
+        b.load_size(7, 0);
+      }
+    };
+    assert_eq!(w_of(&sized(300), None, 0), Ok(Some(300)));
+    assert_eq!(w_of(&sized(0), None, 0), Err("875".to_string()));
+    // A place past the memory's end.
+    let past = |b: &mut InstructionBuilder| {
+      b.set_integer(0, 70_000);
+      b.load_at(U8, 7, 0);
+    };
+    assert_eq!(w_of(&past, None, 0), Err("877".to_string()));
+    let over = |b: &mut InstructionBuilder| {
+      b.set_integer(0, 65_534);
+      b.copy_to_memory(0, 7, b"hello");
+    };
+    assert_eq!(w_of(&over, None, 0), Err("877".to_string()));
+  }
+
+  #[test]
+  fn a_column_goes_to_memory_and_memory_to_a_column() {
+    // The words, which the model does not run: it has no bytes for a
+    // column.
+    let mut b = InstructionBuilder::new(&test_table());
+    b.read_column_to_memory(NAME, 0, 1);
+    b.read_column_part(NAME, 0, 1, 2, 3);
+    b.accept();
+    let p = b.finish().expect("finish");
+    assert_eq!(
+      p.words()[..2],
+      [
+        (NAME << 16) | 48 | (1 << 12),
+        (NAME << 19) | (2 << 16) | 47 | (1 << 9) | (3 << 12),
+      ]
+    );
+    assert!(!p.writes());
+    assert!(!p.uses_disk());
+    let mut b = InstructionBuilder::new(&test_table());
+    b.write_column_from_memory(NAME, 0, 1);
+    b.append_column_from_memory(NAME, 0, 1);
+    b.write_column_part(NAME, 0, 1, 2);
+    b.accept();
+    let p = b.finish().expect("finish");
+    assert_eq!(
+      p.words()[..3],
+      [
+        (NAME << 16) | 57 | (1 << 9),
+        (NAME << 16) | 58 | (1 << 9),
+        (NAME << 16) | 0x8000 | 58 | (1 << 9) | (2 << 12),
+      ]
+    );
+    // Each of the three makes the program one that writes, which a
+    // scan and a read do not take.
+    type Write = fn(&mut InstructionBuilder);
+    let writes: [Write; 3] = [
+      |b| b.write_column_from_memory(NAME, 0, 1),
+      |b| b.append_column_from_memory(NAME, 0, 1),
+      |b| b.write_column_part(NAME, 0, 1, 2),
+    ];
+    for write in writes {
+      let mut b = InstructionBuilder::new(&test_table());
+      write(&mut b);
+      b.accept();
+      let p = b.finish().expect("finish");
+      assert!(p.writes());
+      let t = test_table();
+      assert!(check_program(&p, &t, true, false).is_ok());
+      assert!(check_program(&p, &t, false, false).is_err());
+      assert!(check_program(&p, &t, false, true).is_err());
+    }
+    // A column on disk, read or written, makes it one that reads the
+    // disk.
+    let on_disk: [Write; 3] = [
+      |b| b.read_column_to_memory(NAME, 0, 1),
+      |b| b.read_column_part(NAME, 0, 1, 2, 3),
+      |b| b.write_column_from_memory(NAME, 0, 1),
+    ];
+    for touch in on_disk {
+      let mut b = InstructionBuilder::new(&test_table_with_disk(NAME));
+      touch(&mut b);
+      b.accept();
+      assert!(b.finish().expect("finish").uses_disk());
+    }
+    // A column the table has not, a ninth register, and no bytes.
+    assert_eq!(
+      refused(|b| {
+        b.read_column_to_memory(99, 0, 1);
+        b.accept();
+      }),
+      err::IC_ERROR_NO_SUCH_FIELD
+    );
+    assert_eq!(
+      refused(|b| {
+        b.append_column_from_memory(99, 0, 1);
+        b.accept();
+      }),
+      err::IC_ERROR_NO_SUCH_FIELD
+    );
+    assert_eq!(
+      refused(|b| {
+        b.write_column_part(NAME, 0, 1, 8);
+        b.accept();
+      }),
+      err::IC_ERROR_BAD_PROGRAM
+    );
+    assert_eq!(
+      refused(|b| {
+        b.load(MemoryWidth::U8, 8, 0);
+        b.accept();
+      }),
+      err::IC_ERROR_BAD_PROGRAM
+    );
+    assert_eq!(
+      refused(|b| {
+        b.copy_to_memory(0, 1, b"");
+        b.accept();
+      }),
+      err::IC_ERROR_VALUE_TOO_LONG
+    );
+    assert_eq!(
+      refused(|b| {
+        b.copy_to_memory(0, 1, &[0u8; 32_633]);
+        b.accept();
+      }),
+      err::IC_ERROR_VALUE_TOO_LONG
     );
   }
 

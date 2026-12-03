@@ -131,6 +131,52 @@ pub const IC_MAX_SHIFT: u32 = 63;
 pub const IC_INSN_ADD_IMM: u32 = 71;
 /// R3 = R1 − the field, unsigned; NULL if R1 is.
 pub const IC_INSN_SUBTRACT_IMM: u32 = 72;
+/// Jump if R1 = the 6 bits of bits 9–14, 0 to 63; 77 to 81 are ≠, <,
+/// ≤, >, ≥, R1 on the left. A NULL R1 fails the program with 878.
+pub const IC_INSN_JUMP_IF_EQ_IMM: u32 = 76;
+/// The most a register is compared with in one instruction.
+pub const IC_MAX_JUMP_IMM: u32 = 63;
+/// A part of the column in bits 19–31 into memory at R1, behind a word
+/// of its own: R4 bytes from byte R2 on; R3 = the bytes read, NULL for
+/// a NULL column.
+pub const IC_INSN_READ_COLUMN_PART: u32 = 47;
+/// The most a column's id is where a part of it is read: 13 bits.
+pub const IC_MAX_PART_COLUMN: u32 = 0x1FFF;
+/// The column in the field into memory at R1, behind a word of its
+/// own; R3 = its bytes, the length bytes with them, NULL for a NULL
+/// column.
+pub const IC_INSN_READ_COLUMN_TO_MEMORY: u32 = 48;
+/// R1 = the byte of memory at the field, unsigned; 50 and 51 are 2 and
+/// 4 bytes, unsigned, and 52 is 8 bytes, signed (see [`MemWidth`]).
+/// Their numbers plus 64 have the place in R1 and the value in R2.
+pub const IC_INSN_LOAD_8: u32 = 49;
+/// Memory at the field = the low byte of R1, which is unsigned; 54 and
+/// 55 are 2 and 4 bytes of an unsigned R1, and 56 is the 8 bytes of a
+/// signed one. Another kind of value fails the program with 878.
+/// Their numbers plus 64 have the place in R2.
+pub const IC_INSN_STORE_8: u32 = 53;
+/// The column in the field = the R2 bytes of memory behind the word at
+/// R1; none makes it NULL. On an update.
+pub const IC_INSN_WRITE_COLUMN_FROM_MEMORY: u32 = 57;
+/// The R2 bytes of memory behind the two words at R1, appended to the
+/// column in the field. Its number plus 64 writes them from the
+/// column's byte R3 on.
+pub const IC_INSN_APPEND_COLUMN_FROM_MEMORY: u32 = 58;
+/// The field's bytes, in the words after, into memory at R1; R2 =
+/// their number.
+pub const IC_INSN_COPY_TO_MEMORY: u32 = 59;
+/// R2 = the two bytes of memory at R1 as a length, the low one first.
+/// Its number plus 64 writes R2 there as one.
+pub const IC_INSN_LOAD_SIZE: u32 = 60;
+/// R2 bytes of memory at R1 = 0: number 61, another instruction's,
+/// plus 64.
+pub const IC_INSN_ZERO_MEMORY: u32 = 125;
+/// The 8 bytes of memory at the field = R1, signed or unsigned.
+pub const IC_INSN_STORE_REGISTER: u32 = 62;
+/// The last byte of the memory an instruction may name.
+pub const IC_MAX_MEMORY: u32 = 65_535;
+/// The most bytes [`IC_INSN_COPY_TO_MEMORY`] copies.
+pub const IC_MAX_MEMORY_COPY: u32 = 32_632;
 /// R1 = the input in the field, a signed integer, never NULL.
 pub const IC_INSN_READ_INPUT: u32 = 121;
 
@@ -276,6 +322,22 @@ impl MathOp {
   pub fn divides(self) -> bool {
     matches!(self, MathOp::Divide | MathOp::Remainder)
   }
+}
+
+/// How many bytes of memory an instruction moves to or from a
+/// register, and how they are read: the number its instruction adds to
+/// [`IC_INSN_LOAD_8`] or [`IC_INSN_STORE_8`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum MemWidth {
+  /// One byte, unsigned.
+  U8 = 0,
+  /// Two bytes, unsigned, the low one first.
+  U16 = 1,
+  /// Four bytes, unsigned.
+  U32 = 2,
+  /// Eight bytes, signed.
+  I64 = 3,
 }
 
 /// A place in a program that jumps go to, handed out before it is
@@ -602,6 +664,166 @@ impl ProgramWriter {
     self.check_reg(b);
     let insn = IC_INSN_JUMP_IF_EQ + cmp as u32;
     self.push_jump(insn_word(insn) | r1(a) | r2(b), to);
+  }
+
+  /// Jump to `to` if R`reg` compares with `value`, 0 to 63, as `cmp`
+  /// says, the register on the left. A NULL fails the program with
+  /// 878.
+  pub fn jump_if_imm(&mut self, cmp: RegCmp, reg: u32, value: u32, to: Label) {
+    self.check_reg(reg);
+    if value > IC_MAX_JUMP_IMM {
+      self.fail(err::IC_ERROR_BAD_PROGRAM);
+    }
+    let insn = IC_INSN_JUMP_IF_EQ_IMM + cmp as u32;
+    self.push_jump(insn_word(insn) | r1(reg) | ((value & 0x3F) << 9), to);
+  }
+
+  /// `column` into memory at R`at`, behind a word of its own; R`size`
+  /// = its bytes, NULL for a NULL column.
+  pub fn read_column_to_memory(&mut self, column: u32, at: u32, size: u32) {
+    self.check_reg(at);
+    self.check_reg(size);
+    self.check_column(column);
+    let insn = insn_word(IC_INSN_READ_COLUMN_TO_MEMORY);
+    self.push(insn | r1(at) | r3(size) | field(column));
+  }
+
+  /// R`count` bytes of `column` from its byte R`from` on, into memory
+  /// at R`at` behind a word of their own; R`size` = the bytes read.
+  /// The column's id is of 13 bits here.
+  pub fn read_column_part(
+    &mut self,
+    column: u32,
+    at: u32,
+    from: u32,
+    count: u32,
+    size: u32,
+  ) {
+    self.check_reg(at);
+    self.check_reg(from);
+    self.check_reg(count);
+    self.check_reg(size);
+    if column > IC_MAX_PART_COLUMN {
+      self.fail(err::IC_ERROR_NO_SUCH_FIELD);
+    }
+    let insn = insn_word(IC_INSN_READ_COLUMN_PART);
+    let regs = r1(at) | r2(from) | r3(size) | r4(count);
+    self.push(insn | regs | ((column & IC_MAX_PART_COLUMN) << 19));
+  }
+
+  /// R`dest` = the bytes of memory at `offset`, as `width` says.
+  pub fn load(&mut self, width: MemWidth, dest: u32, offset: u16) {
+    self.check_reg(dest);
+    let insn = insn_word(IC_INSN_LOAD_8 + width as u32);
+    self.push(insn | r1(dest) | field(u32::from(offset)));
+  }
+
+  /// R`dest` = the bytes of memory at R`at`.
+  pub fn load_at(&mut self, width: MemWidth, dest: u32, at: u32) {
+    self.check_reg(dest);
+    self.check_reg(at);
+    let insn = insn_word(IC_INSN_LOAD_8 + width as u32 + IC_INSN_IMM);
+    self.push(insn | r1(at) | r2(dest));
+  }
+
+  /// Memory at `offset` = R`src`, as many bytes as `width` says.
+  pub fn store(&mut self, width: MemWidth, offset: u16, src: u32) {
+    self.check_reg(src);
+    let insn = insn_word(IC_INSN_STORE_8 + width as u32);
+    self.push(insn | r1(src) | field(u32::from(offset)));
+  }
+
+  /// Memory at R`at` = R`src`.
+  pub fn store_at(&mut self, width: MemWidth, at: u32, src: u32) {
+    self.check_reg(src);
+    self.check_reg(at);
+    let insn = insn_word(IC_INSN_STORE_8 + width as u32 + IC_INSN_IMM);
+    self.push(insn | r1(src) | r2(at));
+  }
+
+  /// The 8 bytes of memory at `offset` = R`src`, whatever its kind.
+  pub fn store_register(&mut self, offset: u16, src: u32) {
+    self.check_reg(src);
+    let insn = insn_word(IC_INSN_STORE_REGISTER);
+    self.push(insn | r1(src) | field(u32::from(offset)));
+  }
+
+  /// `bytes`, 1 to 32 632 of them, into memory at R`at`; R`size` =
+  /// their number.
+  pub fn copy_to_memory(&mut self, at: u32, size: u32, bytes: &[u8]) {
+    self.check_reg(at);
+    self.check_reg(size);
+    if bytes.is_empty() || bytes.len() > IC_MAX_MEMORY_COPY as usize {
+      self.fail(err::IC_ERROR_VALUE_TOO_LONG);
+      return;
+    }
+    let insn = insn_word(IC_INSN_COPY_TO_MEMORY);
+    self.push(insn | r1(at) | r2(size) | field(bytes.len() as u32));
+    let mut i: usize = 0;
+    while i < bytes.len() {
+      let mut word = [0u8; 4];
+      let take = (bytes.len() - i).min(4);
+      word[..take].copy_from_slice(&bytes[i..i + take]);
+      self.push(u32::from_ne_bytes(word));
+      i += 4;
+    }
+  }
+
+  /// R`size` bytes of memory at R`at` = 0.
+  pub fn zero_memory(&mut self, at: u32, size: u32) {
+    self.check_reg(at);
+    self.check_reg(size);
+    self.push(insn_word(IC_INSN_ZERO_MEMORY) | r1(at) | r2(size));
+  }
+
+  /// R`dest` = the two bytes of memory at R`at`, a length.
+  pub fn load_size(&mut self, dest: u32, at: u32) {
+    self.check_reg(dest);
+    self.check_reg(at);
+    self.push(insn_word(IC_INSN_LOAD_SIZE) | r1(at) | r2(dest));
+  }
+
+  /// The two bytes of memory at R`at` = R`size`, a length.
+  pub fn store_size(&mut self, at: u32, size: u32) {
+    self.check_reg(at);
+    self.check_reg(size);
+    let insn = insn_word(IC_INSN_LOAD_SIZE + IC_INSN_IMM);
+    self.push(insn | r1(at) | r2(size));
+  }
+
+  /// `column` = the R`size` bytes of memory behind the word at R`at`.
+  pub fn write_column_from_memory(&mut self, column: u32, at: u32, size: u32) {
+    self.memory_to_column(IC_INSN_WRITE_COLUMN_FROM_MEMORY, column, at, size);
+  }
+
+  /// The R`size` bytes of memory behind the two words at R`at`,
+  /// appended to `column`.
+  pub fn append_column_from_memory(&mut self, column: u32, at: u32, size: u32) {
+    self.memory_to_column(IC_INSN_APPEND_COLUMN_FROM_MEMORY, column, at, size);
+  }
+
+  /// The R`size` bytes of memory behind the two words at R`at`, into
+  /// `column` from its byte R`from` on.
+  pub fn write_column_part(
+    &mut self,
+    column: u32,
+    at: u32,
+    size: u32,
+    from: u32,
+  ) {
+    self.check_reg(from);
+    let insn = IC_INSN_APPEND_COLUMN_FROM_MEMORY + IC_INSN_IMM;
+    self.memory_to_column(insn, column, at, size);
+    if let Some(word) = self.words.last_mut() {
+      *word |= r3(from);
+    }
+  }
+
+  fn memory_to_column(&mut self, insn: u32, column: u32, at: u32, size: u32) {
+    self.check_reg(at);
+    self.check_reg(size);
+    self.check_column(column);
+    self.push(insn_word(insn) | r1(at) | r2(size) | field(column));
   }
 
   /// End; the row passes.
@@ -1273,6 +1495,95 @@ mod tests {
     }
     w.clear();
     w.math(MathOp::Multiply, 0, 8, 0);
+    w.accept();
+    let e = w.finish().expect_err("register");
+    assert_eq!(e.code, err::IC_ERROR_CONDITION_TOO_COMPLEX);
+  }
+
+  #[test]
+  fn a_jump_on_a_small_integer_has_it_in_bits_9_to_14() {
+    let mut w = ProgramWriter::new();
+    let to = w.new_label();
+    w.jump_if_imm(RegCmp::Eq, 3, 63, to);
+    w.jump_if_imm(RegCmp::Ge, 0, 0, to);
+    w.place(to);
+    w.accept();
+    w.finish().expect("finish");
+    // 76 is 12 with bit 15, and 81 is 17.
+    assert_eq!(
+      w.words()[..2],
+      [
+        (2 << 16) | 0x8000 | 12 | (3 << 6) | (63 << 9),
+        (1 << 16) | 0x8000 | 17,
+      ]
+    );
+    w.clear();
+    let to = w.new_label();
+    w.jump_if_imm(RegCmp::Lt, 0, 64, to);
+    w.place(to);
+    w.accept();
+    let e = w.finish().expect_err("the integer");
+    assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM);
+  }
+
+  #[test]
+  fn the_memory_instructions_are_laid_out_as_the_data_node_reads_them() {
+    let mut w = ProgramWriter::new();
+    w.read_column_to_memory(5, 1, 2);
+    w.read_column_part(5, 1, 2, 3, 4);
+    w.load(MemWidth::U8, 6, 4);
+    w.load(MemWidth::I64, 6, 0xFFF8);
+    w.load_at(MemWidth::U16, 6, 7);
+    w.store(MemWidth::U32, 12, 5);
+    w.store_at(MemWidth::U8, 7, 5);
+    w.store_register(16, 5);
+    w.copy_to_memory(1, 2, b"abcde");
+    w.zero_memory(1, 2);
+    w.load_size(3, 1);
+    w.store_size(1, 3);
+    w.write_column_from_memory(5, 1, 2);
+    w.append_column_from_memory(5, 1, 2);
+    w.write_column_part(5, 1, 2, 3);
+    w.accept();
+    w.finish().expect("finish");
+    assert_eq!(
+      w.words()[..16],
+      [
+        (5 << 16) | 48 | (1 << 6) | (2 << 12),
+        (5 << 19) | (3 << 16) | 47 | (1 << 6) | (2 << 9) | (4 << 12),
+        (4 << 16) | 49 | (6 << 6),
+        (0xFFF8 << 16) | 52 | (6 << 6),
+        0x8000 | 50 | (7 << 6) | (6 << 9),
+        (12 << 16) | 55 | (5 << 6),
+        0x8000 | 53 | (5 << 6) | (7 << 9),
+        (16 << 16) | 62 | (5 << 6),
+        (5 << 16) | 59 | (1 << 6) | (2 << 9),
+        u32::from_ne_bytes(*b"abcd"),
+        u32::from_ne_bytes(*b"e\0\0\0"),
+        0x8000 | 61 | (1 << 6) | (2 << 9),
+        60 | (1 << 6) | (3 << 9),
+        0x8000 | 60 | (1 << 6) | (3 << 9),
+        (5 << 16) | 57 | (1 << 6) | (2 << 9),
+        (5 << 16) | 58 | (1 << 6) | (2 << 9),
+      ]
+    );
+    assert_eq!(
+      w.words()[16],
+      (5 << 16) | 0x8000 | 58 | (1 << 6) | (2 << 9) | (3 << 12)
+    );
+    // No bytes, a column of more than 13 bits for a part, a register.
+    w.clear();
+    w.copy_to_memory(0, 1, b"");
+    w.accept();
+    let e = w.finish().expect_err("bytes");
+    assert_eq!(e.code, err::IC_ERROR_VALUE_TOO_LONG);
+    w.clear();
+    w.read_column_part(0x2000, 0, 1, 2, 3);
+    w.accept();
+    let e = w.finish().expect_err("column");
+    assert_eq!(e.code, err::IC_ERROR_NO_SUCH_FIELD);
+    w.clear();
+    w.load_at(MemWidth::U8, 8, 0);
     w.accept();
     let e = w.finish().expect_err("register");
     assert_eq!(e.code, err::IC_ERROR_CONDITION_TOO_COMPLEX);

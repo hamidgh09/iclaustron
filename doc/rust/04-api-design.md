@@ -1307,7 +1307,31 @@ seen by the author: its names and its shape are Q22.
     (`dest, src, count`, 0 to 63, another failing the finish);
   - since phase 11.8, `multiply`, `divide`, `remainder` (`dest, a,
     b`) and their `_integer` forms (`dest, src, u16`), a division by
-    an integer of 0 failing the finish.
+    an integer of 0 failing the finish;
+  - since phase 11.10, `copy(dest, src)`, which is `add_integer` of 0
+    as the reference API has it.
+- **Memory (phases 11.11 and 11.12, 2026-12-03)**: one method for
+  each of the reference API's, the widths a `MemoryWidth` (`U8`,
+  `U16`, `U32`, `I64`) where it has a method for each. The places are
+  in registers, or in the instruction for a load and a store.
+  - `read_column_to_memory(column, at, size)` and
+    `read_column_part(column, at, from, count, size)`, of any column
+    the table has, which may be on disk;
+  - `load(width, dest, offset)`, `load_at(width, dest, at)`,
+    `store(width, offset, src)`, `store_at(width, at, src)`,
+    `store_register(offset, src)`;
+  - `copy_to_memory(at, size, bytes)`, 1 to 32 632 bytes,
+    `zero_memory(at, size)`, `load_size(dest, at)`,
+    `store_size(at, size)`;
+  - `write_column_from_memory(column, at, size)`,
+    `append_column_from_memory(column, at, size)` and
+    `write_column_part(column, at, size, from)`, each of which makes
+    the program one that writes.
+  The builder checks registers, that the column is the table's, and
+  the bytes copied; what is in a register when the program runs is
+  the program's, and the data node's to refuse (chapter 05 §9.2). Two
+  things it does not refuse and stops on are the user guide's to
+  warn of, and Q23.
 - **Labels**: `label()` hands out a `Label`, `place(label)` puts it
   before the next instruction, once. A jump may come before or after
   its label is placed; one after goes backwards. A label's number has
@@ -1322,7 +1346,9 @@ seen by the author: its names and its shape are Q22.
   `jump_if_not_like(column, pattern, to)`, the first tests of a column
   in this builder: on a column of characters or of bytes, which may be
   on disk, with the rule that a NULL goes on, so that the two together
-  tell a NULL from the rest.
+  tell a NULL from the rest. Since phase 11.10,
+  `jump_if_integer(cmp, reg, value, to)`, the register on the left
+  and the integer 0 to 63, a greater one failing the finish.
 - **Endings**: `accept()`; `refuse()`, whose word is among those
   rewritten as the program goes out, 626 or 6000; `refuse_with(code)`,
   6001 to 6999, which makes the program one with codes of its own, so
@@ -1358,13 +1384,22 @@ instruction, each returning 0 unless its builder is null:
 and each with `_integer`, `_bit_not`, `_shift_left`, `_shift_right` and
 each with `_integer`, `_jump`, `_jump_if`,
 `_jump_if_null`, `_jump_if_value`, `_jump_if_like`,
-`_jump_if_not_like` (`b, column, pattern, len, to`), `_accept`, `_refuse`,
+`_jump_if_not_like` (`b, column, pattern, len, to`), `_copy`,
+`_jump_if_integer`, `_read_column_to_memory`, `_read_column_part`,
+`_load`, `_load_at`, `_store`, `_store_at` (each with an `IC_MEMORY_*`
+first), `_store_register`, `_copy_to_memory` (`b, at, size, bytes,
+len`), `_zero_memory`, `_load_size`, `_store_size`,
+`_write_column_from_memory`, `_append_column_from_memory`,
+`_write_column_part`, `_accept`, `_refuse`,
 `_refuse_with`; then `ic_instructions_finish(b, &program)`.
+`IC_PROGRAM_MEMORY` is the memory's size.
 `IC_NDB_ERROR_PROGRAM_NULL_REGISTER` (878),
 `IC_NDB_ERROR_PROGRAM_TOO_LONG` (886), `IC_NDB_ERROR_PROGRAM_SHIFT`
-(891), `IC_NDB_ERROR_PROGRAM_OVERFLOW` (854) and
-`IC_NDB_ERROR_PROGRAM_DIVISOR` (887) name what the data node says of a
-program that goes wrong.
+(891), `IC_NDB_ERROR_PROGRAM_OVERFLOW` (854),
+`IC_NDB_ERROR_PROGRAM_DIVISOR` (887), and for memory
+`IC_NDB_ERROR_PROGRAM_PLACE` (877), `_PART` (875), `_FIXED` (841),
+`_TOO_BIG` (842), `_NOTHING` (843) and `_BYTES` (829) name what the
+data node says of a program that goes wrong.
 
 ### AUTO_INCREMENT (phase 9.2; agreed with the author 2026-10-20)
 

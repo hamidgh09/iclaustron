@@ -533,6 +533,41 @@ const IC_NDB_ERRORS: &[ErrorEntry] = &[
     text: "The program ran too long on a row and was ended",
   },
   ErrorEntry {
+    code: 829,
+    class: ErrorClass::Application,
+    text: "The program's bytes are no value of the column, or it is NULL",
+  },
+  ErrorEntry {
+    code: 841,
+    class: ErrorClass::Application,
+    text: "The program appended to a column of a fixed size",
+  },
+  ErrorEntry {
+    code: 842,
+    class: ErrorClass::Application,
+    text: "The program wrote more bytes than the column holds",
+  },
+  ErrorEntry {
+    code: 843,
+    class: ErrorClass::Application,
+    text: "The program appended nothing to a column",
+  },
+  ErrorEntry {
+    code: 844,
+    class: ErrorClass::Application,
+    text: "The program copied more bytes into memory than a row holds",
+  },
+  ErrorEntry {
+    code: 875,
+    class: ErrorClass::Application,
+    text: "The program read or wrote a part of no bytes, or of too many",
+  },
+  ErrorEntry {
+    code: 877,
+    class: ErrorClass::Application,
+    text: "The program named a place that is not in its memory",
+  },
+  ErrorEntry {
     code: 854,
     class: ErrorClass::Application,
     text: "The program worked out a number that does not fit 64 bits",

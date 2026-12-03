@@ -2544,6 +2544,68 @@ of 11.7. Not yet seen by the author (Q22).
   data node does not take; an empty pattern; the other column tests in
   the `InstructionBuilder`; an example.
 
+### 11.10 A register copied, and compared with a small integer (2026-12-03)
+
+The first of three phases that give the `InstructionBuilder` what the
+reference API's builder has. Not yet seen by the author (Q22).
+
+- `ProgramWriter`: `jump_if_imm`, instructions 76 to 81.
+- `InstructionBuilder`: `copy(dest, src)`, which is `add_integer` of
+  0 as the reference has it, and `jump_if_integer(cmp, reg, value,
+  to)`, the integer 0 to 63.
+- C: `ic_instructions_copy`, `ic_instructions_jump_if_integer`.
+- Tests. Unit: the words; each comparison on the model, a NULL, an
+  integer of 64 at the finish. Integration, `reg_`: a copy of a
+  value, a NULL and an unsigned value; sixteen comparisons, signed
+  and unsigned; a NULL (878).
+
+### 11.11 Memory read (2026-12-03)
+
+- `ProgramWriter`: 47 to 56, 59, 60, 62, 113 to 120, 124 and 125
+  (`MemWidth`; chapter 05 §9.2).
+- `InstructionBuilder`: `read_column_to_memory`, `read_column_part`,
+  `load`, `load_at`, `store`, `store_at`, `store_register`,
+  `copy_to_memory`, `zero_memory`, `load_size`, `store_size`, the
+  widths a `MemoryWidth`.
+- C: a function for each, `IC_MEMORY_*`, `IC_PROGRAM_MEMORY`, and the
+  codes 875 and 877, in the error table now.
+- The model of the interpreter has a memory, and says of each
+  register whether it is unsigned; it does not read a column into
+  memory, having no bytes for one.
+- Tests. Unit: the words; every width loaded and stored, by a place in
+  the instruction and in a register; the register's kind (878); a
+  length; zeroing; places past the end (877); the builder's checks.
+  Integration, `mem_`: the size of five kinds of column read whole,
+  empty and NULL; their bytes by every width; parts, at the start,
+  within, over the end and past it; bytes copied, zeroed, stored and
+  loaded; the kinds; places that are none; a scan filtered by a byte;
+  a loop that adds a column's bytes.
+- Found: a part of a column with length bytes is read from the
+  column's first byte (chapter 05 §9.2). The test says so when it
+  sees it, and when it no longer does.
+
+### 11.12 Memory written to columns (2026-12-03)
+
+- `ProgramWriter`: 57, 58 and 122.
+- `InstructionBuilder`: `write_column_from_memory`,
+  `append_column_from_memory`, `write_column_part`.
+- C: a function for each, and the codes 829, 841, 842 and 843.
+- Tests. Unit: the words; that each makes the program one that
+  writes, and a column on disk one that reads the disk. Integration,
+  `mem_`: a column of one length byte, of two, of a fixed size and an
+  integer written whole; to its last byte, and one more (842); made
+  NULL; copied from another; an append to each kind of length, twice,
+  to the column's last byte, to a column of a fixed size (841), of
+  nothing (843), to a NULL (829); a part written over the start and
+  over the end. The C API's program test reads, stores, appends and
+  writes a part through the header.
+- Found, twice, by a test that stopped both data nodes of the
+  cluster: an append past the column's size is taken, and a part
+  written into a NULL column stops the commit (chapter 05 §9.2; Q23).
+  Neither is tried any more, and the user guide warns of both.
+- Not in it: the reference API's conversions between numbers and
+  text, its searches and its sort; an example.
+
 ## Phase 12 — BLOB, TEXT and JSON (about 7 weeks)
 
 Planned with the author on 2026-11-11, from the author's model of how

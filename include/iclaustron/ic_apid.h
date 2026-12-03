@@ -580,6 +580,38 @@
 #define IC_NDB_ERROR_PROGRAM_DIVISOR 887
 
 /*
+ A program named a place that is not in its memory (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_PLACE 877
+
+/*
+ A program read or wrote a part of no bytes, or of too many (an NDB
+ error).
+ */
+#define IC_NDB_ERROR_PROGRAM_PART 875
+
+/*
+ A program appended to a column of a fixed size (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_FIXED 841
+
+/*
+ A program wrote more bytes than the column holds (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_TOO_BIG 842
+
+/*
+ A program appended nothing to a column (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_NOTHING 843
+
+/*
+ A program appended to a column that is NULL, or its bytes are no
+ value of the column (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_BYTES 829
+
+/*
  A text that is not a connectstring.
  */
 #define IC_ERROR_PARSE_CONNECTSTRING 7056
@@ -813,6 +845,32 @@
  numbered from 0.
  */
 #define IC_PROGRAM_REGISTERS 8
+
+/*
+ The bytes of memory a program written an instruction at a time
+ has, numbered from 0.
+ */
+#define IC_PROGRAM_MEMORY 65536
+
+/*
+ One byte of memory, unsigned, to or from a register.
+ */
+#define IC_MEMORY_U8 0
+
+/*
+ Two bytes of memory, unsigned, the low one first.
+ */
+#define IC_MEMORY_U16 1
+
+/*
+ Four bytes of memory, unsigned.
+ */
+#define IC_MEMORY_U32 2
+
+/*
+ Eight bytes of memory, signed.
+ */
+#define IC_MEMORY_I64 3
 
 /*
  A value or condition a builder could not make, from a null builder or
@@ -4681,6 +4739,233 @@ int32_t ic_instructions_jump_if(IC_INSTRUCTION_BUILDER *builder,
                                 uint32_t a,
                                 uint32_t b,
                                 IC_PROGRAM_LABEL to);
+
+/*
+ R`dest` = R`src`, NULL too, and unsigned if it is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_copy(IC_INSTRUCTION_BUILDER *builder,
+                             uint32_t dest,
+                             uint32_t src);
+
+/*
+ Jump to `to` if R`reg` compares with `value`, 0 to 63, as `cmp`
+ says, an `IC_CMP_*`, in one instruction; else go on. A NULL register
+ fails the program (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`). Another
+ `cmp` and a greater `value` fail the finish (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_jump_if_integer(IC_INSTRUCTION_BUILDER *builder,
+                                        uint32_t cmp,
+                                        uint32_t reg,
+                                        uint32_t value,
+                                        IC_PROGRAM_LABEL to);
+
+/*
+ `column`, whole, into memory at R`at`, a multiple of 4; R`size` =
+ its bytes, NULL for a NULL column. The bytes are the column's as the
+ data node keeps them, its one or two length bytes first where it has
+ them, and stand 4 bytes after R`at`.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_read_column_to_memory(IC_INSTRUCTION_BUILDER *builder,
+                                              uint32_t column,
+                                              uint32_t at,
+                                              uint32_t size);
+
+/*
+ R`count` bytes of `column`, 1 or more, from its byte R`from` on, into
+ memory 4 bytes after R`at`; R`size` = the bytes read, NULL for a NULL
+ column and past the column's end. RonDB 26.10.1 reads a column with
+ length bytes from its first byte whatever R`from` says.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_read_column_part(IC_INSTRUCTION_BUILDER *builder,
+                                         uint32_t column,
+                                         uint32_t at,
+                                         uint32_t from,
+                                         uint32_t count,
+                                         uint32_t size);
+
+/*
+ R`dest` = the bytes of memory at `offset`, as `width` says, an
+ `IC_MEMORY_*`: 1, 2 or 4 bytes give an unsigned value, 8 a signed
+ one. Another `width` fails the finish (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_load(IC_INSTRUCTION_BUILDER *builder,
+                             uint32_t width,
+                             uint32_t dest,
+                             uint16_t offset);
+
+/*
+ R`dest` = the bytes of memory at R`at`, as `ic_instructions_load`.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_load_at(IC_INSTRUCTION_BUILDER *builder,
+                                uint32_t width,
+                                uint32_t dest,
+                                uint32_t at);
+
+/*
+ Memory at `offset` = R`src`, as many bytes as `width` says. 1, 2 and
+ 4 bytes are of an unsigned register and 8 of a signed one: another
+ kind, and a NULL, fail the program
+ (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_store(IC_INSTRUCTION_BUILDER *builder,
+                              uint32_t width,
+                              uint16_t offset,
+                              uint32_t src);
+
+/*
+ Memory at R`at` = R`src`, as `ic_instructions_store`.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_store_at(IC_INSTRUCTION_BUILDER *builder,
+                                 uint32_t width,
+                                 uint32_t at,
+                                 uint32_t src);
+
+/*
+ The 8 bytes of memory at `offset` = R`src`, signed or unsigned; a
+ NULL fails the program.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_store_register(IC_INSTRUCTION_BUILDER *builder,
+                                       uint16_t offset,
+                                       uint32_t src);
+
+/*
+ R`size` bytes of memory at R`at` = 0.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_zero_memory(IC_INSTRUCTION_BUILDER *builder,
+                                    uint32_t at,
+                                    uint32_t size);
+
+/*
+ R`dest` = the two bytes of memory at R`at` as a length, the low one
+ first.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_load_size(IC_INSTRUCTION_BUILDER *builder,
+                                  uint32_t dest,
+                                  uint32_t at);
+
+/*
+ The two bytes of memory at R`at` = R`size` as a length, 1 or more
+ (`IC_NDB_ERROR_PROGRAM_PART` otherwise).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_store_size(IC_INSTRUCTION_BUILDER *builder,
+                                   uint32_t at,
+                                   uint32_t size);
+
+/*
+ `column` = R`size` bytes of memory, 4 bytes after R`at`, a multiple
+ of 4: the column's bytes as the data node keeps them, the length
+ bytes first where it has them. A size of 0 makes the column NULL. On
+ an update only.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_write_column_from_memory(IC_INSTRUCTION_BUILDER *builder,
+                                                 uint32_t column,
+                                                 uint32_t at,
+                                                 uint32_t size);
+
+/*
+ R`size` bytes of memory, 8 bytes after R`at`, appended to `column`,
+ one with length bytes: length bytes as the column's and then what is
+ appended, R`size` counting both. On an update only.
+
+ What is appended must fit the column: RonDB 26.10.1 takes an append
+ that makes the column longer than it may be, and the data node that
+ next reads the row stops.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_append_column_from_memory(IC_INSTRUCTION_BUILDER *builder,
+                                                  uint32_t column,
+                                                  uint32_t at,
+                                                  uint32_t size);
+
+/*
+ R`size` bytes of memory, 8 bytes after R`at`, with no length bytes
+ of their own, written into `column` from its byte R`from` on, the
+ column's length bytes counted in R`from`. One with length bytes, on
+ an update only.
+
+ The column must not be NULL: RonDB 26.10.1 stops its data nodes at
+ the commit of such a write.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_write_column_part(IC_INSTRUCTION_BUILDER *builder,
+                                          uint32_t column,
+                                          uint32_t at,
+                                          uint32_t size,
+                                          uint32_t from);
+
+/*
+ `len` bytes at `bytes`, 1 to 32 632, into memory at R`at`; R`size` =
+ their number. They are copied into the program.
+ `IC_ERROR_NULL_POINTER` for null `bytes`.
+
+ # Safety
+
+ As `ic_instructions_place`; `bytes` is null or points to `len`
+ readable bytes.
+ */
+int32_t ic_instructions_copy_to_memory(IC_INSTRUCTION_BUILDER *builder,
+                                       uint32_t at,
+                                       uint32_t size,
+                                       const uint8_t *bytes,
+                                       size_t len);
 
 /*
  The program, once every label a jump goes to is placed and the last

@@ -914,6 +914,11 @@ same way, with the same inputs.
   `jump_if_not_like(column, pattern, label)`, on a column of characters
   or of bytes and not on a register, the pattern as "Patterns" has it.
   A NULL column takes neither jump and goes on;
+- `copy(dest, src)`, a register into another, NULL or unsigned as it
+  is; and `jump_if_integer(cmp, reg, k, label)`, a register compared
+  with an integer of 0 to 63 in one instruction, where `jump_if` needs
+  the integer in a register of its own;
+- memory: "Memory" below;
 - endings: `accept()`; `refuse()`, as a missed condition, 6000 or 626
   by the abort option and a row passed over in a scan; and
   `refuse_with(code)` with a code of your own, 6001 to 6999, on key
@@ -984,6 +989,108 @@ node says so where it is not:
   886, and a scan ends with it. Each turn of the loop above is four
   instructions: 3996 turns ran and 3997 did not (RonDB 26.10.1,
   2026-11-24).
+
+**Memory.** A program written by instructions has 65 536 bytes of
+memory of its own, for each row anew and not zeroed, that it reads
+columns of bytes into, works on a register at a time, and writes
+columns from. A place in it is a number of bytes from its start, in a
+register or, for a load and a store, in the instruction.
+
+- `read_column_to_memory(column, at, size)` reads a column whole. Its
+  bytes stand 4 bytes after the place in R`at`, which is a multiple of
+  4 and at most 32 968; the 4 bytes before them are the data node's.
+  R`size` is how many, and NULL for a NULL column. They are the bytes
+  the data node keeps: a `VARBINARY` or `VARCHAR` of up to 255 bytes
+  has one length byte first, a longer one two, the low one first, and
+  a `BINARY`, a `CHAR` and an integer have none. So an `abcde` read to
+  place 0 is `05 61 62 63 64 65` from byte 4 on, and its size 6;
+- `read_column_part(column, at, from, count, size)` reads R`count`
+  bytes, 1 or more, from byte R`from` on, the length bytes being the
+  first. R`size` is how many were read, fewer where the column ends
+  before, and NULL for a NULL column and past the column's end. An
+  integer column has no parts (875). **On RonDB 26.10.1 a column with
+  length bytes is read from its first byte whatever R`from` says**,
+  with the size that the part asked for would have; a `BINARY` and a
+  `CHAR` are read as asked;
+- `load(width, dest, offset)` and `load_at(width, dest, at)` put 1, 2,
+  4 or 8 bytes of memory into a register, `MemoryWidth::U8`, `U16`,
+  `U32` and `I64` (`IC_MEMORY_U8` and so on): the first three give an
+  unsigned value and the last a signed one;
+- `store(width, offset, src)` and `store_at(width, at, src)` put a
+  register into memory. 1, 2 and 4 bytes are of an unsigned register
+  and 8 of a signed one, and another kind fails the operation with 878,
+  as a NULL does. `set_integer` and an input make a signed register; a
+  load of 1, 2 or 4 bytes and a column that is `UNSIGNED` make an
+  unsigned one, and a signed value that is not below 0 added to an
+  unsigned one is unsigned. `store_register(offset, src)` stores the 8
+  bytes of either kind;
+- `copy_to_memory(at, size, bytes)` puts 1 to 32 632 bytes of your own
+  there, which go with the program, and their number into R`size`;
+  `zero_memory(at, size)` zeroes R`size` bytes;
+- `load_size(dest, at)` reads two length bytes as a number, and
+  `store_size(at, size)` writes a number of 1 or more as two;
+- `write_column_from_memory(column, at, size)` makes the column the
+  R`size` bytes that stand 4 bytes after R`at`, a multiple of 4: the
+  bytes as the data node keeps them, length bytes first where the
+  column has them, and R`size` counting those too. A size of 0 makes
+  it NULL, and more than the column holds fails with 842. The 4 bytes
+  at R`at` are written over;
+- `append_column_from_memory(column, at, size)` appends to a column
+  with length bytes. What is appended stands 8 bytes after R`at` with
+  length bytes of its own before it, as the column has them, and
+  R`size` counts both: to append `!?` to a `VARBINARY(40)`, the bytes
+  `02 21 3F` and a size of 3;
+- `write_column_part(column, at, size, from)` writes R`size` bytes
+  that stand 8 bytes after R`at`, these with no length bytes, into a
+  column with length bytes from its byte R`from` on, the column's
+  length bytes counted in R`from`. The column grows where they go past
+  its end.
+
+The three that write make the program one for updates only, as
+`write_column` does. A place that is not in memory, or no multiple of 4
+where one is asked for, fails the operation with 877.
+
+**Two things a program must see to itself on RonDB 26.10.1, since the
+data node does not and stops, with every other data node that then
+reads the row, at a restart too:**
+
+- **what `append_column_from_memory` appends must fit the column.** An
+  append that makes the column longer than it may be is taken, and the
+  next read of the row stops the data node. Read the column's length
+  bytes first and compare;
+- **`write_column_part` is not for a NULL column.** Both data nodes of
+  a test cluster stopped at the commit. Test with
+  `read_column_to_memory`, whose size is then NULL, and write the
+  column whole where it is.
+
+An append to a NULL column fails with 829, of nothing with 843, and to
+a column of a fixed size with 841, none of which does harm. A place in
+a register is not checked for being below 0 by every instruction: a
+load or a store at such a place reads or writes outside the program's
+memory. Keep places 0 or more.
+
+This appends a line to a `VARBINARY(300)` log where it fits, and
+refuses with 6040 where it does not:
+
+```rust
+let line = b"\x05\x00 done";              // two length bytes, 5 bytes
+let mut b = InstructionBuilder::new(&table);
+let (room, full) = (b.label(), b.label());
+b.set_integer(0, 0);
+b.read_column_to_memory(log_id, 0, 1); // r1 = its bytes, or NULL
+b.jump_if_null(1, full);
+b.set_integer(2, 302 - 5);             // the most it may be before
+b.jump_if(Cmp::Le, 1, 2, room);
+b.place(full);
+b.refuse_with(6040);
+b.place(room);
+b.set_integer(0, 400);                 // a place of its own
+b.set_integer(3, 408);                 // 8 bytes after it
+b.copy_to_memory(3, 4, line);          // r4 = 7
+b.append_column_from_memory(log_id, 0, 4);
+b.accept();
+let program = b.finish()?;
+```
 
 **Reading after an update.** An update can read columns back after its
 program has run, into a row of their own laid out by a record of their
@@ -1315,7 +1422,13 @@ asked for once it has completed.
 | 626 | no row with that key; or a program's condition did not hold, on an operation that ignores errors | user |
 | 630 | a row with that key is there already | user |
 | 893 | the row would break a unique index; the error data names it | user |
+| 829 | a program appended to a column that is NULL, or wrote bytes that are no value of the column | user |
+| 841 | a program appended to a column of a fixed size | user |
+| 842 | a program wrote more bytes than the column holds | user |
+| 843 | a program appended nothing to a column | user |
 | 854 | a program worked out a number that does not fit 64 bits | user |
+| 875 | a program read or wrote a part of no bytes, or of an integer column | user |
+| 877 | a program named a place that is not in its memory | user |
 | 878 | a program compared a register that was NULL | user |
 | 886 | a program ran too long on a row and the data node ended it | user |
 | 887 | a program divided by 0 | user |
