@@ -7298,6 +7298,36 @@ pub unsafe extern "C" fn ic_program_refuse_unless(
   })
 }
 
+/// A scan stops in a fragment after the first row there that passes the
+/// program's condition and has `cond` true: the row is returned and is
+/// its fragment's last. The scan's other fragments go on, each to a
+/// last row of its own, so a scan of a table of several partitions may
+/// return a row from each. A condition that is unknown, from a NULL,
+/// does not stop it. A key operation runs the program as if this were
+/// not said. A program has one such condition: a second comes back from
+/// the finish (`IC_ERROR_BAD_PROGRAM`). A continuous scan does not take
+/// the program (`IC_ERROR_NOT_SUPPORTED`): RonDB 26.10 aborts the data
+/// node on it.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_stop_after(
+  builder: *mut IcProgramBuilder,
+  cond: IcProgramCond,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let b = match unsafe { builder_of(builder) } {
+    Some(b) => b,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  guarded(|| {
+    b.stop_after(Cond::from_u32(cond));
+    0
+  })
+}
+
 /// The program's handle, made from a compiled program.
 fn program_out(made: Arc<Program>, program: *mut *mut IcProgram) -> i32 {
   let handle = Box::into_raw(Box::new(made)) as *mut IcProgram;
@@ -8210,6 +8240,23 @@ pub unsafe extern "C" fn ic_instructions_accept(
   unsafe { on_instructions(builder, |b| b.accept()) }
 }
 
+/// End: the row passes and is the last of its fragment, which the scan
+/// reads no further. The scan's other fragments go on, each to a last
+/// row of its own. A key operation takes it as `ic_instructions_accept`.
+/// A continuous scan does not take a program that has one
+/// (`IC_ERROR_NOT_SUPPORTED`): RonDB 26.10 aborts the data node on it.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_accept_last(
+  builder: *mut IcInstructionBuilder,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.accept_last()) }
+}
+
 /// End: the row is refused as a missed condition is. A scan passes it
 /// over; a key operation fails with `IC_NDB_ERROR_CONDITION` where it
 /// aborts on error and with `IC_NDB_ERROR_NO_SUCH_ROW` where it ignores
@@ -8672,6 +8719,22 @@ pub unsafe extern "C" fn ic_program_writes(program: *const IcProgram) -> bool {
   // SAFETY: the caller's promise.
   match unsafe { program_of(program) } {
     Some(p) => p.writes(),
+    None => false,
+  }
+}
+
+/// True if the program ends a fragment at a row (`ic_program_stop_after`,
+/// `ic_instructions_accept_last`), which a continuous scan does not
+/// take; false for a null program.
+///
+/// # Safety
+///
+/// A non-null `program` is a program handle not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_stops(program: *const IcProgram) -> bool {
+  // SAFETY: the caller's promise.
+  match unsafe { program_of(program) } {
+    Some(p) => p.stops(),
     None => false,
   }
 }

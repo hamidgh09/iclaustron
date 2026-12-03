@@ -2737,7 +2737,17 @@ Seen: comparisons 1, 2, 4 and 5 with rules 0 and 2 (§9.6).
   or 6002 as the program says, alone where they ignore errors and with
   their transaction where they abort on error.
 - **`ACCEPT_LAST`**: as `ACCEPT`, and the fragment's scan ends after
-  the row.
+  the row: the data node reports the fragment complete with the batch
+  the row is in, as it does one read to its end, and the scan's other
+  fragments go on. A key operation takes it as `ACCEPT`. Seen on a
+  26.10 cluster (2026-12-03, phase 11.15): a committed read and a scan
+  holding shared or exclusive locks, of a table and of an ordered
+  index, each fragment returning its first such row and none after;
+  and a continuous scan (§7) aborting the data node at the row, on the
+  `ndbrequire(!scanCompleted)` of `sendScanFragConf` in
+  `DblqhMain.cpp`, which the close of a fragment for its last row
+  reaches while the continuous scan is running. A program with the
+  word is therefore kept from a continuous scan.
 
 ### 9.5 Where a program travels
 

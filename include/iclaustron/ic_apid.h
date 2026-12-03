@@ -4238,6 +4238,25 @@ int32_t ic_program_refuse_unless(IC_PROGRAM_BUILDER *builder,
                                  uint32_t code);
 
 /*
+ A scan stops in a fragment after the first row there that passes the
+ program's condition and has `cond` true: the row is returned and is
+ its fragment's last. The scan's other fragments go on, each to a
+ last row of its own, so a scan of a table of several partitions may
+ return a row from each. A condition that is unknown, from a NULL,
+ does not stop it. A key operation runs the program as if this were
+ not said. A program has one such condition: a second comes back from
+ the finish (`IC_ERROR_BAD_PROGRAM`). A continuous scan does not take
+ the program (`IC_ERROR_NOT_SUPPORTED`): RonDB 26.10 aborts the data
+ node on it.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+int32_t ic_program_stop_after(IC_PROGRAM_BUILDER *builder,
+                              IC_PROGRAM_COND cond);
+
+/*
  Compile the condition `top` with the builder's assignments into a
  program, which any number of operations may run, each with its own
  inputs. The builder stays, and may finish another.
@@ -4818,6 +4837,19 @@ int32_t ic_instructions_jump_if_value(IC_INSTRUCTION_BUILDER *builder,
 int32_t ic_instructions_accept(IC_INSTRUCTION_BUILDER *builder);
 
 /*
+ End: the row passes and is the last of its fragment, which the scan
+ reads no further. The scan's other fragments go on, each to a last
+ row of its own. A key operation takes it as `ic_instructions_accept`.
+ A continuous scan does not take a program that has one
+ (`IC_ERROR_NOT_SUPPORTED`): RonDB 26.10 aborts the data node on it.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_accept_last(IC_INSTRUCTION_BUILDER *builder);
+
+/*
  End: the row is refused as a missed condition is. A scan passes it
  over; a key operation fails with `IC_NDB_ERROR_CONDITION` where it
  aborts on error and with `IC_NDB_ERROR_NO_SUCH_ROW` where it ignores
@@ -5125,6 +5157,17 @@ void ic_program_free(IC_PROGRAM *program);
  A non-null `program` is a program handle not yet freed.
  */
 bool ic_program_writes(const IC_PROGRAM *program);
+
+/*
+ True if the program ends a fragment at a row (`ic_program_stop_after`,
+ `ic_instructions_accept_last`), which a continuous scan does not
+ take; false for a null program.
+
+ # Safety
+
+ A non-null `program` is a program handle not yet freed.
+ */
+bool ic_program_stops(const IC_PROGRAM *program);
 
 /*
  The inputs the program reads, a bit each, input 0 the lowest; 0 for a

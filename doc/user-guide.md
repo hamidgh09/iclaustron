@@ -614,6 +614,8 @@ bottom-up, each giving an id, and compiles them into a program:
 - checks, for a key operation: `refuse_unless(cond, code)`, a condition
   the row must meet and the code of your own the operation fails with
   when it does not ("Checks" below);
+- a place to stop, for a scan: `stop_after(cond)`, the row after which
+  a fragment is read no further ("A fragment's last row" below);
 - then `finish(Some(top))`, or `finish(None)` for a program that only
   assigns (`ic_program_builder_finish`,
   `ic_program_builder_finish_no_condition`).
@@ -872,6 +874,45 @@ bits set there are the mask. In SQL the four are `(c & m) = m`,
 - A mask of no bits is a mask: every column has all of its bits, and
   none of them.
 
+**A fragment's last row.** A scan that has found what it looks for
+need not read the rest: `stop_after(cond)` (`ic_program_stop_after`)
+names the row to stop after. The first row of a fragment that passes
+the program's condition and has `cond` true is returned, and the data
+node reads that fragment no further.
+
+```rust
+// The rows whose val is not 3, up to the first whose id is 150 or more.
+let v = b.column(val);
+let three = b.integer(3);
+let top = b.compare(Cmp::Ne, v, three);
+let i = b.column(id);
+let from = b.integer(150);
+let stop = b.compare(Cmp::Ge, i, from);
+b.stop_after(stop);
+let filter = b.finish(Some(top))?;
+```
+
+- It stops a fragment, not the scan. The other fragments go on, each
+  to a last row of its own, so a scan of a table of eight partitions
+  may return eight such rows. Where one row is wanted, scan one
+  partition (`ScanArgs::partition`, or a range that fixes it), or
+  count the rows yourself and close the scan.
+- The row that stops a fragment is returned: there is no stopping at a
+  row that is not. The condition is tested only on rows that pass the
+  program's own, so a row the filter refuses stops nothing.
+- A fragment has its rows in no order you can count on in a table
+  scan. In a scan of an ordered index each fragment has them in the
+  index's order, so "up to the first id of 150 or more" means what it
+  says there.
+- A condition that is unknown, from a NULL, does not stop it.
+- A program has one such condition (`IC_ERROR_BAD_PROGRAM` at the
+  finish for a second).
+- A key operation runs the program as if this were not said.
+- A continuous scan does not take the program
+  (`IC_ERROR_NOT_SUPPORTED` when it is started): RonDB 26.10 aborts
+  the data node on it. `Program::stops()` (`ic_program_stops`) says
+  whether a program is one.
+
 **Bitwise values.** `bit_and`, `bit_or`, `bit_xor`, `bit_not`,
 `shift_left` and `shift_right` work on integers of 64 bits, as the sums
 do, and stand wherever a value does: compared in a condition, or
@@ -960,7 +1001,9 @@ same way, with the same inputs.
   with an integer of 0 to 63 in one instruction, where `jump_if` needs
   the integer in a register of its own;
 - memory: "Memory" below;
-- endings: `accept()`; `refuse()`, as a missed condition, 6000 or 626
+- endings: `accept()`; `accept_last()`, the row passed as its
+  fragment's last, as "A fragment's last row" has it, and as `accept()`
+  on a key operation; `refuse()`, as a missed condition, 6000 or 626
   by the abort option and a row passed over in a scan; and
   `refuse_with(code)` with a code of your own, 6001 to 6999, on key
   operations only.

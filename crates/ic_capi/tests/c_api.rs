@@ -1972,6 +1972,81 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
     }
     ic_program_free(none_set);
     ic_program_free(all_set);
+
+    // A fragment's last row. Each fragment returns the first row it
+    // meets whose id is 5 or above and no row after it, by a condition
+    // to stop after and by an instruction; a row below 5 passes.
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, id);
+    let five = ic_program_integer(builder, 5);
+    let from_five = ic_program_compare(builder, IC_CMP_GE, column, five);
+    assert_eq!(ic_program_stop_after(builder, from_five), 0);
+    let mut stop_after: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish_no_condition(builder, &mut stop_after);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert!(ic_program_stops(stop_after));
+    // A second condition to stop after fails the finish.
+    assert_eq!(ic_program_stop_after(builder, from_five), 0);
+    let ret = ic_program_builder_finish_no_condition(builder, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_program_builder_free(builder);
+    assert_eq!(
+      ic_program_stop_after(std::ptr::null_mut(), from_five),
+      IC_ERROR_NULL_POINTER
+    );
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let last = ic_instructions_label(steps);
+    assert_eq!(ic_instructions_read_column(steps, 0, id), 0);
+    let ret = ic_instructions_jump_if_integer(steps, IC_CMP_GE, 0, 5, last);
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    assert_eq!(ic_instructions_place(steps, last), 0);
+    assert_eq!(ic_instructions_accept_last(steps), 0);
+    let mut accept_last: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut accept_last);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert!(ic_program_stops(accept_last));
+    assert!(!ic_program_stops(filter));
+    assert!(!ic_program_stops(std::ptr::null()));
+    ic_instructions_free(steps);
+    assert_eq!(
+      ic_instructions_accept_last(std::ptr::null_mut()),
+      IC_ERROR_NULL_POINTER
+    );
+    let fragments: usize = mysql(&format!(
+      "SELECT COUNT(*) FROM information_schema.partitions
+       WHERE table_schema = '{}' AND table_name = 'capi_prog'",
+      IC_IT_DB
+    ))
+    .expect("the partitions")
+    .trim()
+    .parse()
+    .expect("a count");
+    for program in [stop_after, accept_last] {
+      assert_eq!(ic_apid_conn_set_scan_program(conn, scan, program), 0);
+      assert_eq!(ic_apid_conn_start_scan(conn, scan, &args), 0);
+      let mut lasts = 0;
+      let mut rows = 0;
+      loop {
+        let ret = ic_apid_conn_next_row(conn, scan, &mut more);
+        assert_eq!(ret, 0, "next row: {}", message(ret));
+        if !more {
+          break;
+        }
+        let row = ic_apid_scan_row(conn, scan, &mut len);
+        let found: i64 = get(rec, row, len, id).parse().expect("an id");
+        rows += 1;
+        if found >= 5 {
+          lasts += 1;
+        }
+      }
+      // At least the one that stopped a fragment, and no more than
+      // one for each fragment.
+      assert!(lasts >= 1, "a last row: {} of {}", lasts, rows);
+      assert!(lasts <= fragments, "{} last rows", lasts);
+    }
+    ic_program_free(accept_last);
+    ic_program_free(stop_after);
     assert_eq!(ic_apid_conn_set_scan_program(conn, scan, filter), 0);
     ic_program_free(compared);
 

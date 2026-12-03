@@ -1274,6 +1274,21 @@ between them, without subroutine ids for the caller to keep:
   out of the mask. In C, `ic_program_bit_test(b, test, a, mask)` with
   `IC_BITS_ALL_SET` and the rest.
 
+- **A fragment's last row (phase 11.15, 2026-12-03)**:
+  `stop_after(cond)` on the builder, one for a program
+  (`IC_ERROR_BAD_PROGRAM` for a second). Where the program would end
+  with its `ACCEPT`, after the condition and the assignments, the
+  condition to stop is compiled as any other and jumps over an
+  `ACCEPT_LAST` (chapter 05 §9.4) to the `ACCEPT` where it is false
+  or unknown. The reference API has the instruction as
+  `interpret_exit_last_row` and its scan filter has nothing for it.
+  The data node ends the fragment, not the scan; a key operation takes
+  the word as an `ACCEPT`. `Program::stops()` is true for such a
+  program, and a continuous scan refuses it when it is started
+  (`IC_ERROR_NOT_SUPPORTED`): the data node aborts on one (chapter 05
+  §9.4). In C, `ic_program_stop_after(b, cond)` and
+  `ic_program_stops(program)`.
+
 - **Products and divisions (phase 11.8, 2026-12-01)**: `multiply(a,
   b)`, `divide(a, b)` and `remainder(a, b)` on the builder, values as
   the bitwise ones are and worked out the same way; an integer of 0 to
@@ -1379,7 +1394,9 @@ seen by the author: its names and its shape are Q22.
   Since phase 11.14, `jump_if_bits(test, column, rec, row, to)`, the
   `BitTest` of the other builder on a BIT column, its mask taken as
   `jump_if_column` takes its value.
-- **Endings**: `accept()`; `refuse()`, whose word is among those
+- **Endings**: `accept()`; `accept_last()` since phase 11.15, the
+  row its fragment's last, which makes the program one a continuous
+  scan refuses; `refuse()`, whose word is among those
   rewritten as the program goes out, 626 or 6000; `refuse_with(code)`,
   6001 to 6999, which makes the program one with codes of its own, so
   a scan refuses it as it refuses one with checks.
@@ -1398,7 +1415,7 @@ seen by the author: its names and its shape are Q22.
   ending or a `jump` goes on to the next, and the last is one of
   those.
 - **Not in it yet**: column tests against a constant or another column
-  (the `ProgramBuilder` has them), `ACCEPT_LAST`, constants from rows
+  (the `ProgramBuilder` has them), constants from rows
   written after the program, and the instructions the writer does not
   write at all: multiply, divide and remainder, subroutines, the
   memory area.
@@ -1424,7 +1441,7 @@ each with `_integer`, `_jump`, `_jump_if`,
 first), `_store_register`, `_copy_to_memory` (`b, at, size, bytes,
 len`), `_zero_memory`, `_load_size`, `_store_size`,
 `_write_column_from_memory`, `_append_column_from_memory`,
-`_write_column_part`, `_accept`, `_refuse`,
+`_write_column_part`, `_accept`, `_accept_last`, `_refuse`,
 `_refuse_with`; then `ic_instructions_finish(b, &program)`.
 `IC_PROGRAM_MEMORY` is the memory's size.
 `IC_NDB_ERROR_PROGRAM_NULL_REGISTER` (878),

@@ -17497,3 +17497,321 @@ fn dict_a_description_in_fragments_is_bound_inside_a_callback() {
   assert_eq!(wide.num_fields(), IC_IT_WIDE_COLUMNS + 1);
   assert_eq!(conn.unexpected(), 0);
 }
+
+// ---- a fragment's last row (phase 11.15) ----
+
+/// The rows of each `last_` table.
+const IC_IT_LAST_ROWS: i64 = 200;
+
+/// Make and fill the `last_one` table, of one partition, and the
+/// `last_many` table, of as many as the cluster gives it: ids 1 to 200,
+/// val the id modulo 7, and w the id above 100 and NULL up to it.
+fn fill_last() -> Option<()> {
+  let mut values = String::new();
+  let mut id: i64 = 1;
+  while id <= IC_IT_LAST_ROWS {
+    let w = if id > 100 {
+      id.to_string()
+    } else {
+      "NULL".to_string()
+    };
+    if id > 1 {
+      values.push(',');
+    }
+    values.push_str(&format!("({}, {}, {})", id, id % 7, w));
+    id += 1;
+  }
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.last_one;
+     DROP TABLE IF EXISTS {db}.last_many;
+     CREATE TABLE {db}.last_one (
+       id INT NOT NULL PRIMARY KEY, val INT, w INT
+     ) ENGINE=NDB PARTITION BY KEY (id) PARTITIONS 1;
+     CREATE TABLE {db}.last_many (
+       id INT NOT NULL PRIMARY KEY, val INT, w INT
+     ) ENGINE=NDB;
+     INSERT INTO {db}.last_one VALUES {values};
+     INSERT INTO {db}.last_many VALUES {values};",
+    db = IC_IT_DB,
+    values = values
+  ))?;
+  Some(())
+}
+
+/// The partitions MySQL counts in `table`.
+fn last_partitions(table: &str) -> usize {
+  let text = mysql(&format!(
+    "SELECT COUNT(*) FROM information_schema.partitions
+     WHERE table_schema = '{}' AND table_name = '{}'",
+    IC_IT_DB, table
+  ))
+  .expect("the partitions");
+  text.trim().parse().expect("a count")
+}
+
+/// The ids a scan of the primary key's ordered index finds under
+/// `filter`, in the index's order.
+fn last_ordered(
+  conn: &mut ApidConnection,
+  t: &Table,
+  table: &str,
+  filter: &Arc<Program>,
+) -> Vec<i64> {
+  let primary = conn
+    .index_bind(IC_IT_DB, "PRIMARY", table)
+    .expect("bind the primary key's ordered index");
+  let id_rec = record_over(t, &["id"]);
+  let scan = conn
+    .create_index_scan(&primary, &id_rec, &t.rec)
+    .expect("create the index scan");
+  conn
+    .set_scan_program(scan, Some(filter))
+    .expect("the filter");
+  let args = ScanArgs {
+    ordered: true,
+    ..ScanArgs::default()
+  };
+  conn.start_scan(scan, &args).expect("start the scan");
+  let mut ids: Vec<i64> = Vec::new();
+  while conn.next_row(scan).expect("a row") {
+    ids.push(t.get(conn.scan_row(scan), "id").parse().expect("an id"));
+  }
+  conn.free_scan(scan).expect("free the scan");
+  ids
+}
+
+/// An instruction program that passes each row, as its fragment's last
+/// where its id is `from` or above.
+fn last_steps(t: &Table, from: i64) -> Arc<Program> {
+  let id = t.def.field_id("id").expect("id");
+  let mut b = InstructionBuilder::new(&t.def);
+  let last = b.label();
+  b.read_column(0, id);
+  b.set_integer(1, from);
+  b.jump_if(Cmp::Ge, 0, 1, last);
+  b.accept();
+  b.place(last);
+  b.accept_last();
+  b.finish().expect("the program")
+}
+
+/// A program of conditions: rows whose val is not 3, to stop after one
+/// whose id is `from` or above.
+fn last_conds(t: &Table, from: i64) -> Arc<Program> {
+  let id = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let mut b = ProgramBuilder::new(&t.def);
+  let v = b.column(val);
+  let three = b.integer(3);
+  let top = b.compare(Cmp::Ne, v, three);
+  let i = b.column(id);
+  let k = b.integer(from);
+  let stop = b.compare(Cmp::Ge, i, k);
+  b.stop_after(stop);
+  b.finish(Some(top)).expect("the program")
+}
+
+#[test]
+fn last_a_scan_stops_in_a_fragment_after_the_row_that_says_so() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_last().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  for table in ["last_one", "last_many"] {
+    let t = bind(&mut conn, table);
+    let partitions = last_partitions(table);
+    if table == "last_one" {
+      assert_eq!(partitions, 1);
+    }
+
+    // A scan of the table, in whatever order each fragment has its
+    // rows: of the 51 rows from 150 on, each fragment returns the
+    // first it meets and no row after it.
+    // The continuous scan does not take such a program: RonDB 26.10
+    // aborts the data node on it (chapter 05 §9.4).
+    for (lock, is_continuous) in [
+      (ScanLock::Committed, false),
+      (ScanLock::Committed, true),
+      (ScanLock::Shared, false),
+      (ScanLock::Exclusive, false),
+    ] {
+      for by_conds in [false, true] {
+        let filter = if by_conds {
+          last_conds(&t, 150)
+        } else {
+          last_steps(&t, 150)
+        };
+        let said = format!(
+          "{} {:?} continuous {} conds {}",
+          table, lock, is_continuous, by_conds
+        );
+        let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+        conn
+          .set_scan_program(scan, Some(&filter))
+          .expect("the filter");
+        let args = ScanArgs {
+          lock,
+          batch_rows: 7,
+          continuous: is_continuous,
+          timeout_ms: IC_IT_SCAN_WAIT_MS as u32,
+          ..ScanArgs::default()
+        };
+        if is_continuous {
+          let e = conn.start_scan(scan, &args).expect_err("refused");
+          assert_eq!(e.code, err::IC_ERROR_NOT_SUPPORTED, "{}", said);
+          conn.free_scan(scan).expect("free the scan");
+          continue;
+        }
+        let (ids, _, error) = scan_ids(&mut conn, &t, scan, &args);
+        assert!(error.is_none(), "{}: {:?}", said, error);
+        conn.free_scan(scan).expect("free the scan");
+        let mut lasts = 0;
+        for &id in &ids {
+          assert!((1..=IC_IT_LAST_ROWS).contains(&id), "{}", said);
+          if by_conds {
+            assert_ne!(id % 7, 3, "{}: id {}", said, id);
+          }
+          if id >= 150 {
+            lasts += 1;
+          }
+        }
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "{}: a row twice", said);
+        assert!(lasts >= 1, "{}: {:?}", said, ids);
+        assert!(lasts <= partitions, "{}: {} lasts", said, lasts);
+        if partitions == 1 {
+          // The one fragment's last row is the scan's.
+          assert!(ids[ids.len() - 1] >= 150, "{}: {:?}", said, ids);
+        }
+      }
+    }
+
+    // In the order of the ids: every id below 10, then each fragment's
+    // first from 10 on.
+    let ids = last_ordered(&mut conn, &t, table, &last_steps(&t, 10));
+    assert_eq!(ids[..9], [1, 2, 3, 4, 5, 6, 7, 8, 9], "{}", table);
+    assert!(ids.len() >= 10 && ids.len() <= 9 + partitions, "{:?}", ids);
+    if partitions == 1 {
+      assert_eq!(ids[9], 10);
+    }
+    // Ids 3 and 10 have val 3 and do not pass, so 10 stops nothing: the
+    // condition to stop is tested on the rows that pass.
+    let ids = last_ordered(&mut conn, &t, table, &last_conds(&t, 10));
+    assert_eq!(ids[..8], [1, 2, 4, 5, 6, 7, 8, 9], "{}", table);
+    assert!(ids.len() >= 9 && ids.len() <= 8 + partitions, "{:?}", ids);
+    if partitions == 1 {
+      assert_eq!(ids[8], 11);
+    }
+    // w is NULL up to id 100: a condition that is unknown stops
+    // nothing, and the first w above 0 does.
+    let w = t.def.field_id("w").expect("w");
+    let mut b = ProgramBuilder::new(&t.def);
+    let c = b.column(w);
+    let zero = b.integer(0);
+    let stop = b.compare(Cmp::Gt, c, zero);
+    b.stop_after(stop);
+    let filter = b.finish(None).expect("the program");
+    let ids = last_ordered(&mut conn, &t, table, &filter);
+    let mut id: i64 = 1;
+    while id <= 100 {
+      assert_eq!(ids[id as usize - 1], id, "{}", table);
+      id += 1;
+    }
+    assert!(
+      ids.len() >= 101 && ids.len() <= 100 + partitions,
+      "{:?}",
+      ids
+    );
+    if partitions == 1 {
+      assert_eq!(ids[100], 101);
+    }
+    // A condition never true stops nothing.
+    let ids = last_ordered(&mut conn, &t, table, &last_steps(&t, 1000));
+    assert_eq!(ids.len() as i64, IC_IT_LAST_ROWS, "{}", table);
+  }
+  assert_eq!(conn.unexpected(), 0);
+}
+
+#[test]
+fn last_a_key_operation_takes_a_last_row_as_any_other() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_last().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "last_many");
+  let val = t.def.field_id("val").expect("val");
+
+  // A read whose program ends with the last row's end reads its row.
+  let filter = last_steps(&t, 1);
+  let reader = conn.create_query(&t.def, &t.rec, &t.rec).expect("a query");
+  let query = conn.query_mut(reader).expect("the query");
+  query.set_program(Some(&filter)).expect("the filter");
+  t.put(query.key_row_mut(), "id", "5");
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  let read = ReadKeyArgs {
+    kind: ReadKind::Locked,
+    abort_option: AbortOption::AbortOnError,
+    ..ReadKeyArgs::default()
+  };
+  conn.read_key(reader, tid, &read).expect("the read");
+  conn.commit_transaction(tid).expect("commit");
+  assert_eq!(finish(&mut conn, tid), CommitState::Committed);
+  let query = conn.query(reader).expect("the query");
+  assert!(query.error().is_none(), "{:?}", query.error());
+  assert_eq!(t.get(query.attr_row(), "val"), "5");
+  conn.close_transaction(tid).expect("close");
+
+  // An update whose program says where a scan would stop writes its
+  // column all the same: val = val + 10 on row 5, whose val is 5.
+  let mut b = ProgramBuilder::new(&t.def);
+  let v = b.column(val);
+  let ten = b.integer(10);
+  let sum = b.add(v, ten);
+  b.assign(val, sum);
+  let zero = b.integer(0);
+  let stop = b.compare(Cmp::Gt, v, zero);
+  b.stop_after(stop);
+  let program = b.finish(None).expect("the program");
+  let key_rec = record_over(&t, &["id"]);
+  let qid = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let query = conn.query_mut(qid).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  text_row::put_value(&key_rec, 0, "5", query.key_row_mut()).expect("id");
+  let update = WriteKeyArgs {
+    kind: WriteKind::Update,
+    ..WriteKeyArgs::default()
+  };
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  conn
+    .write_key(qid, tid, &update)
+    .expect("define the update");
+  conn.commit_transaction(tid).expect("commit");
+  assert_eq!(finish(&mut conn, tid), CommitState::Committed);
+  conn.close_transaction(tid).expect("close");
+  let query = conn.query(qid).expect("the query");
+  assert!(query.error().is_none(), "{:?}", query.error());
+  let seen = mysql(&format!(
+    "SELECT val FROM {}.last_many WHERE id = 5",
+    IC_IT_DB
+  ))
+  .expect("the value");
+  assert_eq!(seen.trim(), "15");
+  assert_eq!(conn.unexpected(), 0);
+}

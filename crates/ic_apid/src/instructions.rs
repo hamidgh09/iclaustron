@@ -145,6 +145,8 @@ pub struct InstructionBuilder {
   inputs: u32,
   writes: bool,
   own_codes: bool,
+  /// It ends a fragment at a row.
+  stops: bool,
   uses_disk: bool,
   /// The last instruction ends the program or jumps away.
   ended: bool,
@@ -166,6 +168,7 @@ impl InstructionBuilder {
       inputs: 0,
       writes: false,
       own_codes: false,
+      stops: false,
       uses_disk: false,
       ended: false,
       error: None,
@@ -719,6 +722,17 @@ impl InstructionBuilder {
     self.ended = true;
   }
 
+  /// End: the row passes and is the last of its fragment, which the
+  /// scan reads no further; the scan's other fragments go on, each to
+  /// a last row of its own. A key operation takes it as `accept`. A
+  /// continuous scan does not take a program that has one
+  /// (`IC_ERROR_NOT_SUPPORTED`): RonDB 26.10 aborts the data node on it.
+  pub fn accept_last(&mut self) {
+    self.w.accept_last();
+    self.stops = true;
+    self.ended = true;
+  }
+
   /// End: the row is refused as a missed condition is. A scan passes
   /// it over; a key operation fails with 6000 where it aborts on error
   /// and with 626 where it ignores errors.
@@ -774,6 +788,7 @@ impl InstructionBuilder {
       inputs: self.inputs,
       writes: self.writes,
       own_codes: self.own_codes,
+      stops: self.stops,
       uses_disk: self.uses_disk,
     })))
   }
@@ -1374,6 +1389,37 @@ mod tests {
     let row = [Some(1), val, None, None, None, Some(0), w];
     let (code, _) = run_model_code(p.words(), &row, &[0; 16]).expect("run");
     code.is_none()
+  }
+
+  #[test]
+  fn a_row_is_accepted_as_the_last_of_its_fragment() {
+    let t = test_table();
+    let rec = Record::default_for(&t, None).expect("record");
+    let ten = int_row(&rec, VAL, Some(10));
+    // A row whose val > 10 is its fragment's last; any other passes.
+    let mut b = InstructionBuilder::new(&t);
+    let last = b.label();
+    b.jump_if_column(Cmp::Gt, VAL, &rec, &ten, last);
+    b.accept();
+    b.place(last);
+    b.accept_last();
+    let p = b.finish().expect("finish");
+    assert_eq!(p.words()[3..], [0x12, 0x16]);
+    assert!(accepts(&p, Some(11), None));
+    assert!(accepts(&p, Some(3), None));
+    assert!(!p.writes());
+    assert!(!p.own_codes());
+    assert!(p.stops());
+    assert!(check_program(&p, &t, true, false).is_ok());
+    assert!(check_program(&p, &t, false, false).is_ok());
+
+    // It ends the program as the other ends do.
+    let mut b = InstructionBuilder::new(&t);
+    b.accept_last();
+    assert_eq!(b.finish().expect("finish").words(), [0x16]);
+    let mut b = InstructionBuilder::new(&t);
+    b.accept();
+    assert!(!b.finish().expect("finish").stops());
   }
 
   #[test]

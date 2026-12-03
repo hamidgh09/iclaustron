@@ -313,6 +313,8 @@ pub struct ProgramBuilder {
   patterns: Vec<Vec<u8>>,
   assignments: Vec<Assignment>,
   checks: Vec<Check>,
+  /// Where a scan stops in a fragment.
+  stop: Option<Cond>,
   error: Option<IcError>,
 }
 
@@ -326,6 +328,7 @@ impl ProgramBuilder {
       patterns: Vec::new(),
       assignments: Vec::new(),
       checks: Vec::new(),
+      stop: None,
       error: None,
     }
   }
@@ -556,6 +559,25 @@ impl ProgramBuilder {
     });
   }
 
+  /// A scan stops in a fragment after the first row there that passes
+  /// the program's condition and has `condition` true: the row is
+  /// returned and is its fragment's last. The scan's other fragments go
+  /// on, each to a last row of its own, so a scan of a table of several
+  /// partitions may return a row from each. A condition that is unknown,
+  /// from a NULL, does not stop it. A key operation runs the program as
+  /// if this were not said. A program has one such condition
+  /// (`IC_ERROR_BAD_PROGRAM` for a second). A continuous scan does not
+  /// take the program (`IC_ERROR_NOT_SUPPORTED`): RonDB 26.10 aborts the
+  /// data node on it.
+  pub fn stop_after(&mut self, condition: Cond) {
+    self.check_cond(condition);
+    if self.stop.is_some() {
+      self.fail(err::IC_ERROR_BAD_PROGRAM);
+      return;
+    }
+    self.stop = Some(condition);
+  }
+
   /// Compile the checks, the condition under `top`, none for a program
   /// without one, and the assignments. The first error met in building
   /// comes back here.
@@ -592,19 +614,19 @@ impl ProgramBuilder {
           c.refuse();
           c.w.place(accept);
           c.assignments()?;
-          c.w.accept();
+          c.accept()?;
         } else {
           let refuse = c.w.new_label();
           c.cond(&tree, refuse, false)?;
           c.assignments()?;
-          c.w.accept();
+          c.accept()?;
           c.w.place(refuse);
           c.refuse();
         }
       }
       None => {
         c.assignments()?;
-        c.w.accept();
+        c.accept()?;
       }
     }
     for (check, to) in self.checks.iter().zip(missed) {
@@ -625,6 +647,7 @@ impl ProgramBuilder {
       inputs: c.inputs,
       writes: !self.assignments.is_empty(),
       own_codes: !self.checks.is_empty(),
+      stops: self.stop.is_some(),
       uses_disk: self.uses_disk(),
     }))
   }
@@ -729,6 +752,8 @@ pub struct Program {
   writes: bool,
   /// It has checks, which refuse with codes of the application's own.
   own_codes: bool,
+  /// It ends a fragment at a row.
+  stops: bool,
   /// It reads or assigns a column kept on disk.
   uses_disk: bool,
 }
@@ -742,6 +767,7 @@ pub(crate) struct ProgramParts {
   pub(crate) inputs: u32,
   pub(crate) writes: bool,
   pub(crate) own_codes: bool,
+  pub(crate) stops: bool,
   pub(crate) uses_disk: bool,
 }
 
@@ -757,6 +783,7 @@ impl Program {
       inputs: parts.inputs,
       writes: parts.writes,
       own_codes: parts.own_codes,
+      stops: parts.stops,
       uses_disk: parts.uses_disk,
     }
   }
@@ -786,6 +813,12 @@ impl Program {
   /// application's own: a key operation may run it, a scan may not.
   pub fn own_codes(&self) -> bool {
     self.own_codes
+  }
+
+  /// True if it ends a fragment at a row: a scan stops there, but a
+  /// continuous scan does not take it.
+  pub fn stops(&self) -> bool {
+    self.stops
   }
 
   /// True if it reads or assigns a column kept on disk: an operation
@@ -1605,6 +1638,20 @@ impl<'a> Compiler<'a> {
       self.w.write_column(a.column, 0);
       self.w.place(skip);
     }
+    Ok(())
+  }
+
+  /// The row passes: as its fragment's last where the builder's
+  /// condition to stop is true, else as any other.
+  fn accept(&mut self) -> Result<(), IcError> {
+    if let Some(stop) = self.b.stop {
+      let tree = self.normalize(stop, false, 0)?;
+      let go_on = self.w.new_label();
+      self.cond(&tree, go_on, false)?;
+      self.w.accept_last();
+      self.w.place(go_on);
+    }
+    self.w.accept();
     Ok(())
   }
 
@@ -2430,6 +2477,72 @@ mod tests {
   }
 
   #[test]
+  fn a_row_that_stops_the_scan_is_accepted_as_its_fragments_last() {
+    // Stop after val > 100: the test jumps over the ACCEPT_LAST to the
+    // ACCEPT where it does not hold.
+    let mut f = Fixture::new();
+    let stop = f.compare_int(Cmp::Gt, VAL, 100);
+    f.b.stop_after(stop);
+    let p = f.b.finish(None).expect("finish");
+    assert_eq!(p.words(), [0x0004_5097, 0x0001_0004, 100, 0x16, 0x12]);
+    assert!(!p.own_codes());
+    assert!(!p.writes());
+    assert!(p.stops());
+    assert!(check_program(&p, &f.b.table, true, false).is_ok());
+    assert!(check_program(&p, &f.b.table, false, false).is_ok());
+
+    // Under a condition it is tested only once the row has passed, and
+    // the refusal stands after both ends.
+    let mut f = Fixture::new();
+    let top = f.compare_int(Cmp::Gt, VAL, 10);
+    let stop = f.compare_int(Cmp::Gt, VAL, 100);
+    f.b.stop_after(stop);
+    let p = f.b.finish(Some(top)).expect("finish");
+    let n = p.words().len();
+    assert_eq!(p.words()[n - 3..], [0x16, 0x12, 0x0272_0013]);
+    let mut lasts = 0;
+    for &word in p.words() {
+      if word == 0x16 {
+        lasts += 1;
+      }
+    }
+    assert_eq!(lasts, 1);
+    let run_on = |val: Option<i64>| {
+      let row = [Some(1), val, None, None, None, Some(0), None];
+      run(p.words(), &row, &[0; 16]).expect("run").0
+    };
+    assert!(!run_on(Some(10)));
+    assert!(run_on(Some(11)));
+    assert!(run_on(Some(101)));
+    assert!(!run_on(None));
+
+    // A condition that is always unknown never stops it.
+    let mut f = Fixture::new();
+    let c = f.b.column(VAL);
+    let k = f.null(VAL);
+    let unknown = f.b.compare(Cmp::Eq, c, k);
+    f.b.stop_after(unknown);
+    let p = f.b.finish(None).expect("finish");
+    assert_eq!(p.words().last(), Some(&0x12));
+  }
+
+  #[test]
+  fn a_program_stops_a_scan_on_one_condition_of_its_own() {
+    let mut f = Fixture::new();
+    let above = f.compare_int(Cmp::Gt, VAL, 100);
+    let below = f.compare_int(Cmp::Lt, VAL, 5);
+    f.b.stop_after(above);
+    f.b.stop_after(below);
+    let e = f.b.finish(None).expect_err("two");
+    assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM);
+
+    let mut f = Fixture::new();
+    f.b.stop_after(Cond::from_u32(7));
+    let e = f.b.finish(None).expect_err("no such condition");
+    assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM);
+  }
+
+  #[test]
   fn each_check_refuses_with_its_own_code_after_the_rest() {
     // Unless val > 100 refuse with 6001, unless val < 30000 with 6002:
     // each test jumps to its own REFUSE, which stand after the ACCEPT
@@ -3134,7 +3247,8 @@ mod tests {
             pc += 1;
           }
         }
-        18 => return Ok((None, writes)),
+        // 22 passes the row as 18 does, and ends its fragment.
+        18 | 22 => return Ok((None, writes)),
         19 => return Ok((Some(field), Vec::new())),
         // 87 is 23 with a test of bits, whose number sets bit 15.
         23 | 27 | 87 => {

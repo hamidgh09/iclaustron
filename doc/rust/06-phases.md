@@ -2657,6 +2657,36 @@ bits go through a register, there as here.
   with another term and with a NULL told apart, in both builders. The
   C API's program test tests bits through the header.
 
+### 11.15 A fragment's last row (2026-12-03)
+
+The reference's `interpret_exit_last_row`: a row passed as the last
+of its fragment, which the scan reads no further. The writer had the
+word; no builder offered it.
+
+- `InstructionBuilder`: `accept_last()`, an ending.
+- `ProgramBuilder`: `stop_after(cond)`, one for a program, tested
+  where the program would accept: an `ACCEPT_LAST` the condition jumps
+  over where it is false or unknown. The reference's scan filter has
+  no such thing.
+- `Program::stops()`; a continuous scan refuses such a program when it
+  is started (`IC_ERROR_NOT_SUPPORTED`), since RonDB 26.10 aborts the
+  data node on one (chapter 05 §9.4).
+- C: `ic_instructions_accept_last`, `ic_program_stop_after`,
+  `ic_program_stops`.
+- Tests. Unit: the words of both builders; the condition tested only
+  once the row has passed; one that is always unknown; a second
+  refused. Integration, `last_`: a table of one partition and one of
+  as many as the cluster gives, 200 rows each; a table scan as a
+  committed read and under shared and exclusive locks, by both
+  builders, no more last rows than fragments and no row after a
+  fragment's last; the primary key's ordered index, every id below
+  the first to stop and then one for each fragment; a row the filter
+  refuses stopping nothing; a NULL stopping nothing; the continuous
+  scan refused; a key read and a key update taking the word as an
+  `ACCEPT`. The C API's program test stops a scan through the header.
+- Not in it: stopping the whole scan at one row, which the data node
+  does not do; the application counts the rows and closes the scan.
+
 ## Phase 12 — BLOB, TEXT and JSON (about 7 weeks)
 
 Planned with the author on 2026-11-11, from the author's model of how

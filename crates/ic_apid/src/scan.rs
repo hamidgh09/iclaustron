@@ -598,10 +598,18 @@ impl Scan {
     }
   }
 
-  /// Refuse what a run of this scan cannot be started with: an order
-  /// on a table scan; for an ordered run, a callback, an index whose
-  /// order is not known here, or ranges whose numbers do not rise.
+  /// Refuse what a run of this scan cannot be started with: a
+  /// continuous run under a program that ends a fragment at a row; an
+  /// order on a table scan; for an ordered run, a callback, an index
+  /// whose order is not known here, or ranges whose numbers do not rise.
   fn check_run(&self, args: &ScanArgs) -> Result<(), IcError> {
+    if let Some(program) = &self.program {
+      // RonDB 26.10 aborts the data node where a continuous scan's
+      // fragment ends at a row its program names the last.
+      if args.continuous && program.stops() {
+        return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
+      }
+    }
     let index = match &self.index {
       Some(index) => index,
       None => {
