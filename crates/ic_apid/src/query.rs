@@ -194,6 +194,11 @@ pub struct WriteKeyArgs {
   pub abort_option: AbortOption,
   /// RonDB's batching hint.
   pub batch_hint: BatchHint,
+  /// RonDB: a write's program runs on a row the write inserts too,
+  /// filled with its columns' defaults first; without this only the
+  /// values are written there, and the program is left out. Only for
+  /// a write with a program (`IC_ERROR_NOT_SUPPORTED` otherwise).
+  pub program_on_insert: bool,
   /// Anything, given back with the completed query.
   pub user_ref: usize,
   /// Called when the query completes, in place of the executed list.
@@ -976,6 +981,15 @@ impl ApidQuery {
 
   /// A packed row into the row it is for.
   fn unpack(&mut self, words: &[u32]) -> Result<(), IcError> {
+    // A write that inserted its row without running its program read
+    // nothing once it had: no output, and no column after.
+    let flags = &self.execution.flags;
+    if words.is_empty()
+      && flags.interpreted
+      && flags.operation == key_ops::IC_OP_WRITE
+    {
+      return Ok(());
+    }
     // The outputs of its program come first.
     let mut words = words;
     let mut mask: u32 = 0;

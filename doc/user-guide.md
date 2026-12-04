@@ -591,7 +591,10 @@ which runs in the data node on the row an operation holds there:
   row does not meet it, such as an update that only happens while a
   column still has the value the application read;
 - an **update's assignments**, worked out from the row, such as adding
-  to a counter without reading it first.
+  to a counter without reading it first;
+- a **write's** condition and assignments, on the row the write finds
+  and, where it asks, on the row it makes ("Programs on a write"
+  below).
 
 **Building one.** A builder over a table makes values and conditions
 bottom-up, each giving an id, and compiles them into a program:
@@ -607,10 +610,14 @@ bottom-up, each giving an id, and compiles them into a program:
   `Gt` and `Ge` (`IC_CMP_EQ` and so on), `is_null(a)` and
   `is_not_null(a)`, `like(a, pattern)` and `not_like(a, pattern)`
   ("Patterns" below), `bit_test(test, a, mask)` on a `BIT` column
-  ("The bits of a BIT column" below), joined by `and(x, y)`, `or(x, y)` and `not(x)`;
-- assignments, for an update: `assign(column, value)`, and
+  ("The bits of a BIT column" below), `inserts()`, true on a row a
+  write makes ("Programs on a write" below), joined by `and(x, y)`,
+  `or(x, y)` and `not(x)`;
+- assignments, for an update or a write: `assign(column, value)`, and
   `assign_if(column, value, cond)` for one that happens only where its
-  own condition holds;
+  own condition holds. A column is assigned once, or by `assign_if`
+  alone any number of times: those are tried in the order given, so
+  the last whose condition is true stands;
 - checks, for a key operation: `refuse_unless(cond, code)`, a condition
   the row must meet and the code of your own the operation fails with
   when it does not ("Checks" below);
@@ -677,10 +684,10 @@ value that changes between operations belongs in an input.
   shape of the same records that runs it. The inputs are set on each
   operation (`KeyOp::set_input`, `ic_request_set_input`) or on the
   reader (`ScanReader::set_input`, `ic_scan_reader_set_input`).
-- A program goes on key reads, updates and deletes and on scans, and
-  one that assigns only on an update. A program on an insert or a
-  write, through a unique index, or on a scanned row taken over is
-  refused when the operation is defined (`IC_ERROR_NOT_SUPPORTED`,
+- A program goes on key reads, updates, writes and deletes and on
+  scans, and one that assigns only on an update or a write. A program
+  on an insert, through a unique index, or on a scanned row taken over
+  is refused when the operation is defined (`IC_ERROR_NOT_SUPPORTED`,
   7127).
 
 **When the condition does not hold**, a scan passes the row over. A key
@@ -923,6 +930,83 @@ ask for them.
   writes, a bit each.
 - Each output costs three words in the reply, for each row.
 
+**Programs on a write.** A write updates the row if it is there and
+inserts it if it is not, and a program on one has two ways to go.
+
+- As it stands, the program runs only where the row is there, as on an
+  update: its condition can refuse the write, its assignments are
+  made, and the write's own values are written after them. Where the
+  row is not there the program is left out altogether: the row is
+  inserted with the write's values, whatever the program's condition
+  would have said.
+- With `program_on_insert` (`WriteKeyArgs::program_on_insert`,
+  `KeyOp::set_program_on_insert`; in C the field of
+  `IC_WRITE_KEY_ARGS` and `ic_request_set_program_on_insert`), the
+  program runs on the row the write inserts too. It finds that row
+  filled with its columns' defaults, NULL where a column has none; the
+  write's own values go in after the program, as on an update. A
+  program that refuses there leaves no row.
+
+`inserts()` (`ic_program_inserts`) tells the two rows apart: true on a
+row the write makes, false on one it found, and never unknown. A
+counter that starts at its first step:
+
+```rust
+// val = input 0 on a new row, val + input 0 on one that was there
+let mut b = ProgramBuilder::new(&table);
+let val = b.column(val_id);
+let step = b.input(0);
+let sum = b.add(val, step);
+let is_new = b.inserts();
+let was_there = b.not(is_new);
+b.assign_if(val_id, step, is_new);
+b.assign_if(val_id, sum, was_there);
+let counter = b.finish(None)?;
+query.set_program(Some(&counter))?;
+query.set_input(0, 5)?;
+let args = WriteKeyArgs {
+  kind: WriteKind::Write,
+  program_on_insert: true,
+  ..WriteKeyArgs::default()
+};
+conn.write_key(qid, tid, &args)?;
+```
+
+```c
+IC_PROGRAM_VALUE val = ic_program_column(b, val_id);
+IC_PROGRAM_VALUE step = ic_program_input(b, 0);
+IC_PROGRAM_COND is_new = ic_program_inserts(b);
+ret = ic_program_assign_if(b, val_id, step, is_new);
+ret = ic_program_assign_if(b, val_id, ic_program_add(b, val, step),
+                           ic_program_not(b, is_new));
+ret = ic_program_builder_finish_no_condition(b, &counter);
+
+ic_write_key_args_init(&args, sizeof(args));
+args.kind = IC_WRITE_KIND_WRITE;
+args.program_on_insert = 1;
+ret = ic_apid_conn_write_key(conn, query, trans, &args);
+```
+
+- The write's attribute row must hold the key columns as well as the
+  values, as for any write: they are what the insert is made of. Leave
+  out of it the columns the program assigns, or the write's value goes
+  in over the program's.
+- A column the program reads on a new row holds its default. Without a
+  default it is NULL: a sum with it is NULL, and a comparison unknown.
+- A `NOT NULL` column with no default must be given a value, by the
+  write or by the program, or the insert fails.
+- Without `program_on_insert`, a write that inserted read nothing once
+  it had: its outputs are none (`output(n)` gives `None`), its columns
+  read after are not filled, and `result_len()` is 0. With it, both
+  come back as on an update.
+- `inserts()` is false wherever the program is not running on a new
+  row: on an update, a read, a delete or a scan, and on a write
+  without `program_on_insert`.
+- Only a write with a program can ask for `program_on_insert`
+  (`IC_ERROR_NOT_SUPPORTED` when the operation is defined). An insert
+  takes no program at all, and neither does a write through a unique
+  index.
+
 **A fragment's last row.** A scan that has found what it looks for
 need not read the rest: `stop_after(cond)` (`ic_program_stop_after`)
 names the row to stop after. The first row of a fragment that passes
@@ -1018,7 +1102,11 @@ same way, with the same inputs.
   `shift_left_integer` and `shift_right_integer`, by a count of 0 to
   63;
 - `write_column(column, reg)` into an integer column of 32 or 64 bits,
-  on an update only;
+  on an update or a write only;
+- `load_op_type(reg)`: what the operation is doing to the row, as
+  "Programs on a write" has it: `IC_OP_TYPE_INSERT` (2) on a row a
+  write makes, `IC_OP_TYPE_UPDATE` (1) on one a write or an update
+  found. It is what `inserts()` tests;
 - labels: `label()` makes one, `place(label)` puts it before the next
   instruction, once. A label is good in the builder that made it and
   refused in another;

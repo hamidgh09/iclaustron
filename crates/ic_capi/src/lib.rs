@@ -412,6 +412,10 @@ pub const IC_BITS_NONE_SET: u32 = 2;
 pub const IC_BITS_ANY_SET: u32 = 3;
 /// The inputs an operation gives its program, numbered from 0.
 pub const IC_PROGRAM_INPUTS: u32 = 16;
+/// What `ic_instructions_load_op_type` gives where the row was there.
+pub const IC_OP_TYPE_UPDATE: i64 = 1;
+/// What `ic_instructions_load_op_type` gives where the row is new.
+pub const IC_OP_TYPE_INSERT: i64 = 2;
 /// The registers a program written an instruction at a time has,
 /// numbered from 0.
 pub const IC_PROGRAM_REGISTERS: u32 = 8;
@@ -682,6 +686,11 @@ pub struct IcWriteKeyArgs {
   pub abort_option: u32,
   /// One of the `IC_BATCH_HINT_*` values.
   pub batch_hint: u32,
+  /// RonDB: not 0 for a write whose program runs on a row the write
+  /// inserts too, filled with its columns' defaults first; with 0, the
+  /// default, only the values are written there and the program is left
+  /// out. Only for `IC_WRITE_KIND_WRITE` with a program.
+  pub program_on_insert: u32,
   /// Called when the query completes, or NULL for the executed list:
   /// an `IC_APID_CALLBACK`.
   pub callback: Option<
@@ -2920,6 +2929,7 @@ pub unsafe extern "C" fn ic_write_key_args_init(
     kind: IC_WRITE_KIND_UPDATE,
     abort_option: IC_ABORT_DEFAULT,
     batch_hint: IC_BATCH_HINT_NONE,
+    program_on_insert: 0,
     callback: None,
     user_ref: std::ptr::null_mut(),
   };
@@ -3031,6 +3041,7 @@ pub unsafe extern "C" fn ic_apid_conn_write_key(
     kind,
     abort_option,
     batch_hint,
+    program_on_insert: given.program_on_insert != 0,
     user_ref: given.user_ref as usize,
     ..WriteKeyArgs::default()
   };
@@ -5751,6 +5762,38 @@ pub unsafe extern "C" fn ic_request_set_abort_option(
   }
 }
 
+/// RonDB: whether operation `op`, a write, runs its program on a row
+/// it inserts too (not 0), filled with its columns' defaults first, or
+/// only where the row is there (0, the default). Only for a write whose
+/// shape has a program: any other fails as it runs, with
+/// `IC_ERROR_NOT_SUPPORTED`.
+///
+/// Errors: `IC_ERROR_NO_SUCH_FIELD` for an `op` the request does not
+/// have.
+///
+/// # Safety
+///
+/// `request` is a request handle not yet freed, not being run.
+#[no_mangle]
+pub unsafe extern "C" fn ic_request_set_program_on_insert(
+  request: *mut IcRequest,
+  op: u32,
+  on_insert: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let r = match unsafe { request_of(request) } {
+    Some(r) => r,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  match r.ops_mut().get_mut(op as usize) {
+    Some(found) => {
+      found.set_program_on_insert(on_insert != 0);
+      0
+    }
+    None => err::IC_ERROR_NO_SUCH_FIELD,
+  }
+}
+
 /// Where the request's transaction starts: the hint's node or
 /// partition, or with NULL, the default, by the first operation's key.
 /// A partition is of the first operation's table, or of its index's own
@@ -7209,6 +7252,23 @@ pub unsafe extern "C" fn ic_program_not_like(
   unsafe { on_builder(builder, |pb| pb.not_like(a, pattern).as_u32()) }
 }
 
+/// True if the program runs on a row its operation inserts: only for a
+/// write that asks for its program there (`program_on_insert` of
+/// `IC_WRITE_KEY_ARGS`, `ic_request_set_program_on_insert`), and never
+/// unknown. Such a row has its columns' defaults, NULL where there is
+/// none, and the write's values only after the program.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_inserts(
+  builder: *mut IcProgramBuilder,
+) -> IcProgramCond {
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.inserts().as_u32()) }
+}
+
 /// True if `a` is NULL.
 ///
 /// # Safety
@@ -7288,8 +7348,9 @@ pub unsafe extern "C" fn ic_program_not(
 
 /// Column `column` = `value`, once the program's condition has passed:
 /// a constant of any type, or for an integer column of 32 or 64 bits a
-/// value worked out in registers. A column is assigned once; a program
-/// that assigns runs only on an update. What is wrong comes back from
+/// value worked out in registers. A column is assigned once, or by
+/// `ic_program_assign_if` alone; a program that assigns runs only on an
+/// update or a write. What is wrong comes back from
 /// the finish.
 ///
 /// # Safety
@@ -7444,8 +7505,9 @@ fn program_out(made: Arc<Program>, program: *mut *mut IcProgram) -> i32 {
 /// string or other non-integer worked out in registers;
 /// `IC_ERROR_CONDITION_TOO_COMPLEX` for more than eight registers at
 /// once, or a program too long; `IC_ERROR_FIELD_ALREADY_DEFINED` for a
-/// column assigned twice. The program is the caller's, freed with
-/// `ic_program_free`; any thread may use it.
+/// column assigned twice, unless under a condition each time. The
+/// program is the caller's, freed with `ic_program_free`; any thread
+/// may use it.
 ///
 /// # Safety
 ///
@@ -7712,6 +7774,24 @@ pub unsafe extern "C" fn ic_instructions_read_input(
 ) -> i32 {
   // SAFETY: the caller's promise.
   unsafe { on_instructions(builder, |b| b.read_input(reg, input)) }
+}
+
+/// R`reg` = the type of the operation the program runs for, never
+/// NULL: `IC_OP_TYPE_INSERT` for a write whose row is new, which the
+/// program sees only where the write asks for it (`program_on_insert`
+/// of `IC_WRITE_KEY_ARGS`, `ic_request_set_program_on_insert`), and
+/// `IC_OP_TYPE_UPDATE` for a write or an update whose row was there.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_load_op_type(
+  builder: *mut IcInstructionBuilder,
+  reg: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.load_op_type(reg)) }
 }
 
 /// Output `output`, 0 to 15, = R`reg`, which must hold a value: a NULL
@@ -9722,6 +9802,8 @@ mod tests {
       assert!(!IcError::new(code).is_temporary());
     }
     assert_eq!(IC_PROGRAM_INPUTS, ic_apid::program::IC_PROGRAM_INPUTS);
+    assert_eq!(IC_OP_TYPE_UPDATE, ic_apid::program::IC_OP_TYPE_UPDATE);
+    assert_eq!(IC_OP_TYPE_INSERT, ic_apid::program::IC_OP_TYPE_INSERT);
     assert_eq!(IC_PROGRAM_MEMORY, ic_apid::instructions::IC_PROGRAM_MEMORY);
     assert_eq!(
       IC_PROGRAM_REGISTERS,

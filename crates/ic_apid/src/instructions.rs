@@ -270,6 +270,19 @@ impl InstructionBuilder {
     self.ended = false;
   }
 
+  /// R`reg` = the type of the operation the program runs for, never
+  /// NULL: `IC_OP_TYPE_INSERT` for a write whose row is new, which the
+  /// program sees only where the write asks for it
+  /// (`WriteKeyArgs::program_on_insert`), and `IC_OP_TYPE_UPDATE` for a
+  /// write or an update whose row was there.
+  pub fn load_op_type(&mut self, reg: u32) {
+    if !self.check_reg(reg) {
+      return;
+    }
+    self.w.load_op_type(reg);
+    self.ended = false;
+  }
+
   /// Output `output`, 0 to 15, = R`reg`, which must hold a value: a
   /// NULL fails the program (878). The operation reads back every
   /// output the program has an instruction for, so each must be written
@@ -1411,6 +1424,33 @@ mod tests {
     let row = [Some(1), val, None, None, None, Some(0), w];
     let (code, _) = run_model_code(p.words(), &row, &[0; 16]).expect("run");
     code.is_none()
+  }
+
+  #[test]
+  fn the_operations_type_is_loaded_into_a_register() {
+    let t = test_table();
+    // Refuse anything but an update: the model's row is always there.
+    let mut b = InstructionBuilder::new(&t);
+    let passes = b.label();
+    b.load_op_type(2);
+    b.set_integer(3, program::IC_OP_TYPE_UPDATE);
+    b.jump_if(Cmp::Eq, 2, 3, passes);
+    b.refuse();
+    b.place(passes);
+    b.accept();
+    let p = b.finish().expect("finish");
+    assert_eq!(p.words()[0], (2 << 6) | 61);
+    assert!(!p.writes());
+    assert!(accepts(&p, Some(4), None));
+    // A register that is none fails the finish, and the instruction
+    // does not end a program.
+    let mut b = InstructionBuilder::new(&t);
+    b.load_op_type(8);
+    b.accept();
+    assert!(b.finish().is_err());
+    let mut b = InstructionBuilder::new(&t);
+    b.load_op_type(0);
+    assert!(b.finish().is_err());
   }
 
   #[test]

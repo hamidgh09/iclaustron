@@ -800,7 +800,8 @@ simple, 9 queue on redo, 10 execute, 11 start transaction, 12–13 abort
 option, 14 scan takeover, 15 interpreted, 16–18 COLUMN_DATA_ORD words in
 signal (0 for long form), 19 reorg, and RonDB additions 20
 read-committed-base, 21 no-wait, 22 batch-safe, 23 batch-unsafe, 24
-pass-queueing, plus replica-applier, TTL and ring-buffer flags.
+pass-queueing, 27 run an interpreted write's program on an insert too
+(§9.5), plus replica-applier, TTL and ring-buffer flags.
 iClaustron documents bits 0–15 in prose in `ic_apid_handle_messages.ic`
 under the name `NDB_PRIM_KEYREQ`; the stock signal and the RonDB bits
 above supersede it.
@@ -2496,6 +2497,7 @@ Memory and small integers (phases 11.10 to 11.12):
 | 58 | `APPEND_COLUMN_FROM_MEMORY` | R2 bytes of memory at R1 appended to it |
 | 59 | `COPY_TO_MEMORY` | the field's bytes, in the words after, to memory at R1; R2 = their number |
 | 60 | `LOAD_SIZE` | R2 = the two bytes of memory at R1, a length |
+| 61 | `LOAD_OP_TYPE` | R1 = the type of the operation on the row, never NULL: 2 an insert, 1 an update (§9.5) |
 | 62 | `STORE_REGISTER` | 8 bytes of memory at the field = R1 |
 | 76–81 | `JUMP_IF_EQ_IMM`, `_NE_IMM`, `_LT_IMM`, `_LE_IMM`, `_GT_IMM`, `_GE_IMM` | jump if R1 compares so with bits 9–14 (0 to 63) |
 | 113–116 | `LOAD_8_AT` … `LOAD_64_AT` | R2 = memory at R1 |
@@ -2513,7 +2515,7 @@ Described, for later:
 | 45 | `SET_DOUBLE` | R1 = the double in the next two words |
 
 Not described, for now or for pushed joins: 37, 38–44, 46,
-61, 63, 65–70, 73–75, 82, 83 and 101. Unused: 0, 84–86,
+63, 65–70, 73–75, 82, 83 and 101. Unused: 0, 84–86,
 88, 89, 100, 102–112, 126, 127. Numbers 87, 90 and 91 are 23, 26 and
 27 with bit 15 set, which a comparison of 8 or more sets (§9.3).
 
@@ -2901,6 +2903,40 @@ start, abort on error, interpreted):
 
 Not seen yet: a refused key operation, final updates, `CALL` and
 subroutines, `SET_16`, `SET_32`, `SUBTRACT`, the immediates.
+
+- **A write** (2026-12-04, phase 11.17): the reference lets a
+  program go on a write, the operation that updates a row or inserts
+  it, and on no plain insert (its error 4539). The column section is
+  an update's, but with the key columns among the final updates, since
+  an insert is made of them: the reference's old interface copies the
+  key there itself (`transferKeyInfoToAttrInfo` in
+  `NdbOperationSearch.cpp`) and its record interface sends every
+  column of the row. Where the row is there the data node runs the
+  operation as an interpreted update; a key column among the values
+  is compared with the row's and must be equal. Where it is not there
+  are two ways, as `handleInsertReq` in `DbtupExecQuery.cpp` has
+  them:
+  - without flag bit 27 of the request (§6.4), the program is not
+    run. The new row takes its columns' defaults and then the final
+    updates alone; nothing is read before or after, so no output and
+    no final read comes back, and the confirmation says a row of no
+    words;
+  - with bit 27, RonDB 24.10 and later, the whole operation runs on
+    the new row once it has its defaults: the reads before, the
+    program, the final updates, the final reads. A column with no
+    default is NULL to the program. A program that refuses leaves no
+    row.
+
+  `LOAD_OP_TYPE` (61) tells the program which it is: R1 = the low
+  three bits of the operation's type as the row's block has it, 2 for
+  an insert and 1 for an update, a write being one or the other by
+  then. The reference refuses bit 27 on anything but a write (its
+  error 4573), and so does ours. Seen on a 26.10 cluster: a write on
+  a row that is there and on one that is not, each with and without
+  bit 27; 2 and 1 loaded; a default read by the program on a new row
+  and a NULL where there is none; outputs and final reads from an
+  insert with bit 27 and none without; a refusal on an insert, which
+  made no row.
 
 ### 9.7 Our builders
 
@@ -3508,7 +3544,7 @@ code points into.
 - COMMIT_MARKER_FREE_ORD (469) is the two words of the transaction id, sent to the block that sent the KEY_OP_CONF, even when the confirmation is otherwise rejected.
 - Operation types: read 0, update 1, insert 2, delete 3, write 4, exclusive read 5.
 - Abort options: abort on error 0, ignore error 2.
-- Request flag bits: dirty 0, no disk 1, commit 4, operation 5-7, simple 8, execute 10, start 11, abort option 12-13, read committed base 20, no wait 21, batch safe 22, batch unsafe 23.
+- Request flag bits: dirty 0, no disk 1, commit 4, operation 5-7, simple 8, execute 10, start 11, abort option 12-13, read committed base 20, no wait 21, batch safe 22, batch unsafe 23, program on insert 27.
 - In the long form the third word, the column data length, is zero.
 - The coordinator puts at most three operations in one KEY_OP_CONF: six words.
 - KEY_OP_REF is five words: our operation pointer, the transaction id, the error code, more about the error.

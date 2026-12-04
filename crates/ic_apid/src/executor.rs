@@ -322,6 +322,7 @@ pub struct KeyOp {
   shape: Arc<OpShape>,
   kind: OpKind,
   abort_option: AbortOption,
+  program_on_insert: bool,
   key_row: Vec<u8>,
   attr_row: Vec<u8>,
   /// Its program's inputs, and what an update read after the program.
@@ -361,6 +362,7 @@ impl KeyOp {
       shape: Arc::clone(shape),
       kind,
       abort_option: AbortOption::Default,
+      program_on_insert: false,
       key_row: vec![0; shape.key_rec.row_size() as usize],
       attr_row: vec![0; shape.attr_rec.row_size() as usize],
       inputs: [0; IC_PROGRAM_INPUTS as usize],
@@ -412,6 +414,13 @@ impl KeyOp {
   /// rolls it back and a read's fails the read alone.
   pub fn set_abort_option(&mut self, abort_option: AbortOption) {
     self.abort_option = abort_option;
+  }
+
+  /// RonDB: whether a write's program runs on a row the write inserts
+  /// too (`WriteKeyArgs::program_on_insert`); only for a write whose
+  /// shape has a program.
+  pub fn set_program_on_insert(&mut self, on_insert: bool) {
+    self.program_on_insert = on_insert;
   }
 
   /// The key row, laid out by the shape's key record.
@@ -1859,6 +1868,7 @@ impl Runner {
           kind,
           abort_option: op.abort_option,
           batch_hint: BatchHint::None,
+          program_on_insert: op.program_on_insert,
           user_ref: flight,
           callback: None,
           binding: position,

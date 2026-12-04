@@ -87,6 +87,12 @@ use crate::row_codec;
 pub const IC_PROGRAM_INPUTS: u32 = interp::IC_INTERP_INPUTS;
 /// The outputs a program may give its operation.
 pub const IC_PROGRAM_OUTPUTS: u32 = interp::IC_INTERP_OUTPUTS;
+/// What a write's program finds as the operation's type when the row
+/// was there, and what an update's does.
+pub const IC_OP_TYPE_UPDATE: i64 = 1;
+/// What a write's program finds as the operation's type when the row
+/// is new (`WriteKeyArgs::program_on_insert`).
+pub const IC_OP_TYPE_INSERT: i64 = 2;
 
 /// The longest program, in words: the data node takes a column section
 /// of fewer than 32 768 words in all.
@@ -246,6 +252,8 @@ enum ValueNode {
   },
   Integer(i64),
   Input(u32),
+  /// The type of the operation the program runs for.
+  OpType,
   Add(Value, Value),
   Subtract(Value, Value),
   Math(MathOp, Value, Value),
@@ -536,7 +544,10 @@ impl ProgramBuilder {
   }
 
   /// Column `column` = `value` when `condition` is true, once the
-  /// program's condition has passed.
+  /// program's condition has passed. A column may be assigned under
+  /// several conditions, though not then by [`assign`](Self::assign)
+  /// too: they are tried in the order given, so the last that is true
+  /// stands.
   pub fn assign_if(&mut self, column: u32, value: Value, condition: Cond) {
     self.check_cond(condition);
     self.push_assignment(column, value, Some(condition));
@@ -562,6 +573,17 @@ impl ProgramBuilder {
       condition,
       code: code as u16,
     });
+  }
+
+  /// True if the program runs on a row its operation inserts: only
+  /// for a write that asks for its program there
+  /// (`WriteKeyArgs::program_on_insert`), and never unknown. Such a row
+  /// has its columns' defaults, NULL where there is none, and the
+  /// write's values only after the program. Anywhere else it is false.
+  pub fn inserts(&mut self) -> Cond {
+    let op_type = self.push_value(ValueNode::OpType);
+    let insert = self.integer(IC_OP_TYPE_INSERT);
+    self.compare(Cmp::Eq, op_type, insert)
   }
 
   /// Output `output`, 0 to 15, = `value`, once the program's condition
@@ -1443,7 +1465,8 @@ impl<'a> Compiler<'a> {
       ValueNode::Column(_)
       | ValueNode::Constant { .. }
       | ValueNode::Integer(_)
-      | ValueNode::Input(_) => Ok(false),
+      | ValueNode::Input(_)
+      | ValueNode::OpType => Ok(false),
       ValueNode::Add(..) | ValueNode::Subtract(..) | ValueNode::Math(..) => {
         Ok(true)
       }
@@ -1470,7 +1493,9 @@ impl<'a> Compiler<'a> {
     match &self.b.values[v.0 as usize] {
       ValueNode::Column(column) => Ok(self.attr(*column)?.nullable),
       ValueNode::Constant { bytes, .. } => Ok(bytes.is_none()),
-      ValueNode::Integer(_) | ValueNode::Input(_) => Ok(false),
+      ValueNode::Integer(_) | ValueNode::Input(_) | ValueNode::OpType => {
+        Ok(false)
+      }
       ValueNode::Add(x, y)
       | ValueNode::Subtract(x, y)
       | ValueNode::Math(_, x, y)
@@ -1515,6 +1540,10 @@ impl<'a> Compiler<'a> {
       ValueNode::Input(input) => {
         self.w.read_input(reg, *input);
         self.inputs |= 1 << *input;
+        Ok(false)
+      }
+      ValueNode::OpType => {
+        self.w.load_op_type(reg);
         Ok(false)
       }
       ValueNode::Add(x, y) => self.arith(true, *x, *y, reg, depth),
@@ -1658,12 +1687,16 @@ impl<'a> Compiler<'a> {
       self.eval(*value, 0, 0)?;
       self.w.write_output(*output, 0);
     }
-    let mut assigned: Vec<u32> = Vec::new();
+    // A column is assigned once, or under conditions only.
+    let mut assigned: Vec<(u32, bool)> = Vec::new();
     for a in &b.assignments {
-      if assigned.contains(&a.column) {
-        return Err(IcError::new(err::IC_ERROR_FIELD_ALREADY_DEFINED));
+      let always = a.condition.is_none();
+      for (column, was_always) in &assigned {
+        if *column == a.column && (always || *was_always) {
+          return Err(IcError::new(err::IC_ERROR_FIELD_ALREADY_DEFINED));
+        }
       }
-      assigned.push(a.column);
+      assigned.push((a.column, always));
       let target = self.attr(a.column)?;
       let value = &b.values[a.value.0 as usize];
       if let (ValueNode::Constant { column, bytes }, None) =
@@ -2507,6 +2540,39 @@ mod tests {
   }
 
   #[test]
+  fn a_program_asks_whether_its_row_is_new() {
+    // val = 1 on an insert, 2 on a row that was there: the type into
+    // R0 and 2, an insert, into R1 before each test.
+    let mut f = Fixture::new();
+    let one = f.b.integer(1);
+    let two = f.b.integer(2);
+    let is_new = f.b.inserts();
+    let was_there = f.b.not(is_new);
+    f.b.assign_if(VAL, one, is_new);
+    f.b.assign_if(VAL, two, was_there);
+    let p = f.b.finish(None).expect("finish");
+    assert_eq!(p.words()[0], 61);
+    assert_eq!(p.words()[1], (2 << 16) | (1 << 6) | 4);
+    assert!(p.writes());
+    assert_eq!(p.inputs(), 0);
+    // The model's row is always there.
+    let row = [Some(1), Some(10), None, None, None, Some(0), None];
+    let (accepted, writes) = run(p.words(), &row, &[0; 16]).expect("run");
+    assert!(accepted);
+    assert_eq!(writes, [(VAL, Some(2))]);
+    // As a condition it is never unknown, and negates as any other.
+    let mut f = Fixture::new();
+    let is_new = f.b.inserts();
+    let p = f.b.finish(Some(is_new)).expect("finish");
+    assert!(!run(p.words(), &row, &[0; 16]).expect("run").0);
+    let mut f = Fixture::new();
+    let is_new = f.b.inserts();
+    let was_there = f.b.not(is_new);
+    let p = f.b.finish(Some(was_there)).expect("finish");
+    assert!(run(p.words(), &row, &[0; 16]).expect("run").0);
+  }
+
+  #[test]
   fn a_constant_assigned_is_written_after_the_program() {
     let mut f = Fixture::new();
     let k = f.bytes(NAME, b"\x02r3");
@@ -3217,6 +3283,21 @@ mod tests {
     f.b.assign(VAL, k);
     let e = f.b.finish(None).expect_err("twice");
     assert_eq!(e.code, err::IC_ERROR_FIELD_ALREADY_DEFINED);
+    // Under conditions it may be, though not with one that always is.
+    let mut f = Fixture::new();
+    let k = f.b.integer(1);
+    let is_new = f.b.inserts();
+    let was_there = f.b.not(is_new);
+    f.b.assign_if(VAL, k, is_new);
+    f.b.assign_if(VAL, k, was_there);
+    assert!(f.b.finish(None).is_ok());
+    let mut f = Fixture::new();
+    let k = f.b.integer(1);
+    let is_new = f.b.inserts();
+    f.b.assign_if(VAL, k, is_new);
+    f.b.assign(VAL, k);
+    let e = f.b.finish(None).expect_err("always and under a condition");
+    assert_eq!(e.code, err::IC_ERROR_FIELD_ALREADY_DEFINED);
     let mut f = Fixture::new();
     let k = f.b.integer(1);
     f.b.assign(NAME, k);
@@ -3557,6 +3638,12 @@ mod tests {
           uns[r1] = false;
           pc += 1;
         }
+        // The model's row is always there: an update.
+        61 => {
+          regs[r1] = Some(IC_OP_TYPE_UPDATE);
+          uns[r1] = false;
+          pc += 1;
+        }
         // An output takes any value but NULL; the model keeps none.
         123 => {
           if regs[r1].is_none() || field >= 16 {
@@ -3678,6 +3765,8 @@ mod tests {
         Some(math_op(*op as u32, x, y).expect("a result"))
       }
       ValueNode::BitNot(x) => Some(!value_of(b, *x, row, inputs)?),
+      // The model's row is always there.
+      ValueNode::OpType => Some(IC_OP_TYPE_UPDATE),
     }
   }
 

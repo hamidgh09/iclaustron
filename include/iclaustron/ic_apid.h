@@ -868,6 +868,16 @@
 #define IC_PROGRAM_INPUTS 16
 
 /*
+ What `ic_instructions_load_op_type` gives where the row was there.
+ */
+#define IC_OP_TYPE_UPDATE 1
+
+/*
+ What `ic_instructions_load_op_type` gives where the row is new.
+ */
+#define IC_OP_TYPE_INSERT 2
+
+/*
  The registers a program written an instruction at a time has,
  numbered from 0.
  */
@@ -1185,6 +1195,13 @@ typedef struct {
    One of the `IC_BATCH_HINT_*` values.
    */
   uint32_t batch_hint;
+  /*
+   RonDB: not 0 for a write whose program runs on a row the write
+   inserts too, filled with its columns' defaults first; with 0, the
+   default, only the values are written there and the program is left
+   out. Only for `IC_WRITE_KIND_WRITE` with a program.
+   */
+  uint32_t program_on_insert;
   /*
    Called when the query completes, or NULL for the executed list:
    an `IC_APID_CALLBACK`.
@@ -3413,6 +3430,24 @@ int32_t ic_request_set_abort_option(IC_REQUEST *request,
                                     uint32_t abort_option);
 
 /*
+ RonDB: whether operation `op`, a write, runs its program on a row
+ it inserts too (not 0), filled with its columns' defaults first, or
+ only where the row is there (0, the default). Only for a write whose
+ shape has a program: any other fails as it runs, with
+ `IC_ERROR_NOT_SUPPORTED`.
+
+ Errors: `IC_ERROR_NO_SUCH_FIELD` for an `op` the request does not
+ have.
+
+ # Safety
+
+ `request` is a request handle not yet freed, not being run.
+ */
+int32_t ic_request_set_program_on_insert(IC_REQUEST *request,
+                                         uint32_t op,
+                                         uint32_t on_insert);
+
+/*
  Where the request's transaction starts: the hint's node or
  partition, or with NULL, the default, by the first operation's key.
  A partition is of the first operation's table, or of its index's own
@@ -4176,6 +4211,19 @@ IC_PROGRAM_COND ic_program_not_like(IC_PROGRAM_BUILDER *builder,
                                     size_t len);
 
 /*
+ True if the program runs on a row its operation inserts: only for a
+ write that asks for its program there (`program_on_insert` of
+ `IC_WRITE_KEY_ARGS`, `ic_request_set_program_on_insert`), and never
+ unknown. Such a row has its columns' defaults, NULL where there is
+ none, and the write's values only after the program.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_COND ic_program_inserts(IC_PROGRAM_BUILDER *builder);
+
+/*
  True if `a` is NULL.
 
  # Safety
@@ -4229,8 +4277,9 @@ IC_PROGRAM_COND ic_program_not(IC_PROGRAM_BUILDER *builder, IC_PROGRAM_COND x);
 /*
  Column `column` = `value`, once the program's condition has passed:
  a constant of any type, or for an integer column of 32 or 64 bits a
- value worked out in registers. A column is assigned once; a program
- that assigns runs only on an update. What is wrong comes back from
+ value worked out in registers. A column is assigned once, or by
+ `ic_program_assign_if` alone; a program that assigns runs only on an
+ update or a write. What is wrong comes back from
  the finish.
 
  # Safety
@@ -4322,8 +4371,9 @@ int32_t ic_program_stop_after(IC_PROGRAM_BUILDER *builder,
  string or other non-integer worked out in registers;
  `IC_ERROR_CONDITION_TOO_COMPLEX` for more than eight registers at
  once, or a program too long; `IC_ERROR_FIELD_ALREADY_DEFINED` for a
- column assigned twice. The program is the caller's, freed with
- `ic_program_free`; any thread may use it.
+ column assigned twice, unless under a condition each time. The
+ program is the caller's, freed with `ic_program_free`; any thread
+ may use it.
 
  # Safety
 
@@ -4464,6 +4514,20 @@ int32_t ic_instructions_set_integer(IC_INSTRUCTION_BUILDER *builder,
 int32_t ic_instructions_read_input(IC_INSTRUCTION_BUILDER *builder,
                                    uint32_t reg,
                                    uint32_t input);
+
+/*
+ R`reg` = the type of the operation the program runs for, never
+ NULL: `IC_OP_TYPE_INSERT` for a write whose row is new, which the
+ program sees only where the write asks for it (`program_on_insert`
+ of `IC_WRITE_KEY_ARGS`, `ic_request_set_program_on_insert`), and
+ `IC_OP_TYPE_UPDATE` for a write or an update whose row was there.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_load_op_type(IC_INSTRUCTION_BUILDER *builder,
+                                     uint32_t reg);
 
 /*
  Output `output`, 0 to 15, = R`reg`, which must hold a value: a NULL

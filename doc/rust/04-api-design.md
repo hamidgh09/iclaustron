@@ -1179,7 +1179,8 @@ between them, without subroutine ids for the caller to keep:
   - A program goes on key reads, updates and deletes and on scans,
     the basic set's operations (chapter 06 §9.1); one with assignments
     only on an update. Others are refused when the operation is
-    defined.
+    defined. Since phase 11.17 a write takes one as an update does
+    ("Programs on a write" below).
 - **Reads after an update** (the author, 2026-10-20, choosing between
   a record of the columns read after the program and the program's
   outputs, chapter 05 §9.5): a record of their own, beside the
@@ -1273,6 +1274,39 @@ between them, without subroutine ids for the caller to keep:
   `NoneSet` into `AnySet`. The bits past the column's last are put
   out of the mask. In C, `ic_program_bit_test(b, test, a, mask)` with
   `IC_BITS_ALL_SET` and the rest.
+
+- **Programs on a write (phase 11.17, 2026-12-04)**: the reference
+  takes a program on a write (`OO_INTERPRETED` on its `writeTuple`,
+  `interpretedWriteTuple`), and on no plain insert; so does ours now,
+  a write being allowed whatever an update is: a condition,
+  assignments, reads after, outputs. Where the row is there it is an
+  update. Where it is not, the data node leaves the program out and
+  inserts the write's values, unless the write asks for the program
+  there too, the reference's `OO_INTERPRETED_INSERT`: ours is
+  `WriteKeyArgs::program_on_insert` and
+  `KeyOp::set_program_on_insert`, refused on anything but a write
+  with a program (`IC_ERROR_NOT_SUPPORTED`). The write's attribute
+  row is sent whole after the program, key columns too, where an
+  update leaves them out (chapter 05 §9.5). The program tells an
+  insert from an update with the reference's `load_op_type`:
+  `InstructionBuilder::load_op_type(reg)`, giving
+  `IC_OP_TYPE_INSERT` (2) or `IC_OP_TYPE_UPDATE` (1), and on the
+  other builder a condition, `inserts()`, which is that register
+  compared with 2 and so never unknown. Two choices of ours beyond
+  the reference:
+  - `assign_if` may now name a column more than once, so that a
+    column takes one value on an insert and another on an update;
+    they are tried in the order given. A column assigned by `assign`
+    is still assigned once (`IC_ERROR_FIELD_ALREADY_DEFINED`).
+  - a write that inserted without its program gets no row back, where
+    its outputs and reads after would be: the query takes that as
+    nothing read (`output(n)` none, `result_len()` 0), not as an
+    error.
+
+  In C: `program_on_insert` in `IC_WRITE_KEY_ARGS`,
+  `ic_request_set_program_on_insert(request, op, on_insert)`,
+  `ic_instructions_load_op_type(b, reg)`, `ic_program_inserts(b)`,
+  `IC_OP_TYPE_INSERT` and `IC_OP_TYPE_UPDATE`.
 
 - **Outputs (phase 11.16, 2026-12-03)**: `output(n, value)` on the
   builder, 16 of them, each given once; the reference API has the
@@ -1423,6 +1457,9 @@ seen by the author: its names and its shape are Q22.
 - **Outputs**: `write_output(n, reg)` since phase 11.16, which marks
   output `n` as one the program writes and so one every operation
   reads back.
+- **The operation's type**: `load_op_type(reg)` since phase 11.17,
+  for a write's program to tell the row it makes from the row it
+  found.
 - **Endings**: `accept()`; `accept_last()` since phase 11.15, the
   row its fragment's last, which makes the program one a continuous
   scan refuses; `refuse()`, whose word is among those
@@ -1470,7 +1507,8 @@ each with `_integer`, `_jump`, `_jump_if`,
 first), `_store_register`, `_copy_to_memory` (`b, at, size, bytes,
 len`), `_zero_memory`, `_load_size`, `_store_size`,
 `_write_column_from_memory`, `_append_column_from_memory`,
-`_write_column_part`, `_write_output` (`b, output, reg`), `_accept`,
+`_write_column_part`, `_write_output` (`b, output, reg`),
+`_load_op_type` (`b, reg`), `_accept`,
 `_accept_last`, `_refuse`,
 `_refuse_with`; then `ic_instructions_finish(b, &program)`.
 `IC_PROGRAM_MEMORY` is the memory's size.

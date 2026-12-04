@@ -2720,6 +2720,40 @@ operation that ran it, a key operation or each row of a scan.
   reads all the program writes. Outputs on an operation through a
   unique index or a takeover, which run no program.
 
+### 11.17 Programs on a write (2026-12-04)
+
+The reference's interpreted write and its `OO_INTERPRETED_INSERT`: a
+write runs a program on the row it finds and, where it asks, on the
+row it inserts. A plain insert takes no program there either.
+
+- `ProgramWriter`: `load_op_type` (61). `KeyOpFlags::program_on_insert`,
+  bit 27 of the request.
+- A write is allowed what an update is: a program with a condition,
+  assignments, outputs, and reads after. Its values go after the
+  program with their key columns. `WriteKeyArgs::program_on_insert`,
+  `KeyOp::set_program_on_insert`, for a write with a program only.
+- `InstructionBuilder`: `load_op_type(reg)`. `ProgramBuilder`:
+  `inserts()`; `assign_if` on a column more than once.
+  `IC_OP_TYPE_INSERT`, `IC_OP_TYPE_UPDATE`.
+- A write that inserted without its program brings no row back: no
+  outputs, nothing read after, and no error.
+- C: `program_on_insert` of `IC_WRITE_KEY_ARGS`,
+  `ic_request_set_program_on_insert`, `ic_instructions_load_op_type`,
+  `ic_program_inserts`, `IC_OP_TYPE_INSERT`, `IC_OP_TYPE_UPDATE`.
+- Tests. Unit: the instruction's word and the request's bit; both
+  builders; a write's section with its key columns; a column assigned
+  under two conditions. Integration, `wr_`: a write on a row that is
+  there, with reads after, a refusal and a condition; on a row that
+  is not, without the flag (inserted, the program left out, nothing
+  read back) and with it (the type, a default and a NULL read, outputs
+  and reads after, a refusal that leaves no row); both builders; what
+  the define refuses; a request's operations through an executor. The
+  C API has a test of its own for the same through the header.
+- Not in it: a program on a write through a unique index or of a row
+  with blob values, which run no program; the instructions that work
+  in memory on a new row's columns, which are mostly NULL there and
+  were left untested.
+
 ## Phase 12 — BLOB, TEXT and JSON (about 7 weeks)
 
 Planned with the author on 2026-11-11, from the author's model of how

@@ -1011,6 +1011,7 @@ impl ApidConnection {
       abort_option,
       batch_safe: args.batch_hint == BatchHint::Safe,
       batch_unsafe: args.batch_hint == BatchHint::Unsafe,
+      program_on_insert: args.program_on_insert,
       ..KeyOpFlags::default()
     };
     self.define(
@@ -1058,6 +1059,12 @@ impl ApidConnection {
     if state == QueryState::Defined || state == QueryState::Sent {
       return Err(IcError::new(err::IC_ERROR_TRANSACTION_ACTIVE));
     }
+    // Only a write with a program can ask for it to run on an insert.
+    if flags.program_on_insert
+      && (flags.operation != key_ops::IC_OP_WRITE || query.program().is_none())
+    {
+      return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
+    }
     // The blobs' parts are rows of another table that the client keeps
     // in step: a delete by primary or unique key deletes them with the
     // row, in rounds (chapter 06, 12.4 and 12.7). As a scanned row taken
@@ -1097,12 +1104,15 @@ impl ApidConnection {
       );
     }
     // A program, or reads after one, makes the operation interpreted:
-    // a read, an update or a delete by primary key, assigning and
-    // reading after only on an update.
+    // a read, an update, a write or a delete by primary key, assigning
+    // and reading after only on an update or a write. A write's program
+    // runs on a row that is there; on one it inserts, only where the
+    // write asks for that.
     let mut reads_after = query.after_record().is_some();
     if query.program().is_some() || reads_after {
       let operation = flags.operation;
-      let update = operation == key_ops::IC_OP_UPDATE;
+      let update =
+        operation == key_ops::IC_OP_UPDATE || operation == key_ops::IC_OP_WRITE;
       let runs = operation == key_ops::IC_OP_READ
         || operation == key_ops::IC_OP_READ_EXCLUSIVE
         || operation == key_ops::IC_OP_DELETE
@@ -2686,7 +2696,8 @@ pub(crate) fn build_attr_section(
 /// program; the program, refusing with 6000 where the operation aborts
 /// on error and with 626 where it ignores errors (§9.4); for an update
 /// the program's constants and then the attribute row's values, written
-/// after it; and for an update with reads after, those.
+/// after it, a write's as an update's but with its key columns; and
+/// for an update or a write with reads after, those.
 fn build_interpreted_section(
   query: &ApidQuery,
   flags: &KeyOpFlags,
@@ -2717,14 +2728,17 @@ fn build_interpreted_section(
     None => section.out().push(interp::IC_INSN_ACCEPT),
   }
   section.end_part();
-  if flags.operation == key_ops::IC_OP_UPDATE {
+  let write = flags.operation == key_ops::IC_OP_WRITE;
+  if flags.operation == key_ops::IC_OP_UPDATE || write {
     if let Some(program) = program {
       section.out().extend_from_slice(program.updates());
     }
+    // A write's values have its key columns among them, for the row
+    // it may insert.
     row_codec::write_attr_info_append(
       query.attr_record(),
       query.attr_row(),
-      true,
+      !write,
       None,
       section.out(),
     )?;
@@ -2833,6 +2847,54 @@ mod tests {
     assert!(other.set_program(None).is_ok());
     let e = other.set_input(16, 1).expect_err("input");
     assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM);
+  }
+
+  #[test]
+  fn an_interpreted_write_sends_its_key_with_its_values() {
+    use crate::program::ProgramBuilder;
+    // big = big + input 0; the row sets id, the key, and name.
+    let t = crate::program::test_table();
+    let key_rec = Record::default_for(&t, Some(&[0])).expect("key");
+    let attr_rec = Record::default_for(&t, Some(&[0, 2])).expect("attr");
+    let mut b = ProgramBuilder::new(&t);
+    let big = b.column(4);
+    let n = b.input(0);
+    let sum = b.add(big, n);
+    b.assign(4, sum);
+    let p = b.finish(None).expect("finish");
+    let mut query = ApidQuery::new(&t, &key_rec, &attr_rec).expect("query");
+    query.set_program(Some(&p)).expect("program");
+    query.set_input(0, 512).expect("input");
+    let at = attr_rec.field(0).expect("id").offset() as usize;
+    query.attr_row_mut()[at..at + 4].copy_from_slice(&7u32.to_le_bytes());
+    let at = attr_rec.field(1).expect("name").offset() as usize;
+    query.attr_row_mut()[at..at + 3].copy_from_slice(b"\x02r3");
+    let mut flags = KeyOpFlags {
+      operation: key_ops::IC_OP_WRITE,
+      abort_option: key_ops::IC_ABORT_ON_ERROR,
+      interpreted: true,
+      program_on_insert: true,
+      ..KeyOpFlags::default()
+    };
+    let mut out = vec![99];
+    build_attr_section(&query, &flags, false, &mut out).expect("section");
+    let mut code: Vec<u32> = Vec::new();
+    p.code_into(interp::IC_REFUSE_CONDITION, &mut code);
+    let mut want = vec![4, code.len() as u32, 4, 0, 0];
+    want.extend_from_slice(&[0xffff_0004, 0xffa0_0008, 512, 0]);
+    want.extend_from_slice(&code);
+    // id, which an update leaves out, and name, after the program.
+    want.extend_from_slice(&[0x0000_0004, 7, 0x0002_0003, 0x0033_7202]);
+    assert_eq!(out, want);
+    // The section is the same whether or not the program is to run on
+    // an insert: that is a bit of the request.
+    flags.program_on_insert = false;
+    let mut plain = vec![99];
+    build_attr_section(&query, &flags, false, &mut plain).expect("section");
+    assert_eq!(plain, want);
+    assert_ne!(flags.flags_word() & (1 << 27), 1 << 27);
+    flags.program_on_insert = true;
+    assert_eq!(flags.flags_word() & (1 << 27), 1 << 27);
   }
 
   #[test]

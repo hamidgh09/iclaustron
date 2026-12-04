@@ -2726,6 +2726,262 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
   }
 }
 
+// ---- a program on a write ----
+
+/// Make and fill the `capi_wr` table: ids 1 to 5, val ten times the
+/// id, and n its default 7.
+fn setup_capi_wr_table() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.capi_wr;
+     CREATE TABLE {db}.capi_wr (
+       id INT NOT NULL PRIMARY KEY, val INT, n INT NOT NULL DEFAULT 7
+     ) ENGINE=NDB;
+     INSERT INTO {db}.capi_wr (id, val) VALUES
+       (1, 10), (2, 20), (3, 30), (4, 40), (5, 50);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Row `id` of `capi_wr` as MySQL has it: val and n.
+fn capi_wr_row(id: i64) -> Option<String> {
+  mysql(&format!(
+    "SELECT IFNULL(val, 'NULL'), n FROM {}.capi_wr WHERE id = {}",
+    IC_IT_DB, id
+  ))
+}
+
+#[test]
+fn c_api_a_write_runs_its_program_on_an_insert_when_asked() {
+  let global = match connect() {
+    Some(global) => global,
+    None => return,
+  };
+  if setup_capi_wr_table().is_none() {
+    // SAFETY: the handle connect made.
+    unsafe { ic_apid_global_free(global) };
+    return;
+  }
+  let db = cs(IC_IT_DB);
+  let table_name = cs("capi_wr");
+  // SAFETY: every handle below is used while alive and freed once;
+  // every pointer is to a local or a row the library gave.
+  unsafe {
+    let mut conn: *mut IcApidConnection = std::ptr::null_mut();
+    assert_eq!(ic_apid_global_create_connection(global, &mut conn), 0);
+    let mut table: *mut IcTableDef = std::ptr::null_mut();
+    let ret = ic_apid_conn_table_bind(
+      conn,
+      db.as_ptr(),
+      table_name.as_ptr(),
+      &mut table,
+    );
+    assert_eq!(ret, 0, "bind: {}", message(ret));
+    let id = field(table, "id");
+    let val = field(table, "val");
+    let mut key_rec: *mut IcRecord = std::ptr::null_mut();
+    assert_eq!(ic_record_create_default(table, &id, 1, &mut key_rec), 0);
+
+    // The counter, an instruction at a time: output 0 the operation's
+    // type; val = input 0 on a new row, val + input 0 on one that was
+    // there.
+    let mut steps: *mut IcInstructionBuilder = std::ptr::null_mut();
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let is_new = ic_instructions_label(steps);
+    assert_eq!(ic_instructions_load_op_type(steps, 0), 0);
+    assert_eq!(ic_instructions_write_output(steps, 0, 0), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 1, IC_OP_TYPE_INSERT), 0);
+    assert_eq!(ic_instructions_read_input(steps, 2, 0), 0);
+    assert_eq!(ic_instructions_jump_if(steps, IC_CMP_EQ, 0, 1, is_new), 0);
+    assert_eq!(ic_instructions_read_column(steps, 3, val), 0);
+    assert_eq!(ic_instructions_add(steps, 2, 2, 3), 0);
+    assert_eq!(ic_instructions_place(steps, is_new), 0);
+    assert_eq!(ic_instructions_write_column(steps, val, 2), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut counter: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut counter);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    ic_instructions_free(steps);
+    assert_eq!(
+      ic_instructions_load_op_type(std::ptr::null_mut(), 0),
+      IC_ERROR_NULL_POINTER
+    );
+
+    // The same by conditions.
+    let mut builder: *mut IcProgramBuilder = std::ptr::null_mut();
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, val);
+    let given = ic_program_input(builder, 0);
+    let sum = ic_program_add(builder, column, given);
+    let inserts = ic_program_inserts(builder);
+    assert_ne!(inserts, IC_PROGRAM_NONE);
+    let was_there = ic_program_not(builder, inserts);
+    assert_eq!(ic_program_assign_if(builder, val, given, inserts), 0);
+    assert_eq!(ic_program_assign_if(builder, val, sum, was_there), 0);
+    let mut by_conds: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish_no_condition(builder, &mut by_conds);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    ic_program_builder_free(builder);
+    assert_eq!(ic_program_inserts(std::ptr::null_mut()), IC_PROGRAM_NONE);
+
+    // The write's only value is its key, which a write sends with its
+    // values: the key record lays out both rows.
+    let mut query: IcQueryId = 0;
+    assert_eq!(
+      ic_apid_query_create(conn, table, key_rec, key_rec, &mut query),
+      0
+    );
+    assert_eq!(ic_apid_query_set_input(conn, query, 0, 5), 0);
+    let mut write = std::mem::MaybeUninit::<IcWriteKeyArgs>::uninit();
+    ic_write_key_args_init(
+      write.as_mut_ptr(),
+      std::mem::size_of::<IcWriteKeyArgs>(),
+    );
+    let mut write = write.assume_init();
+    assert_eq!(write.program_on_insert, 0);
+    write.kind = IC_WRITE_KIND_WRITE;
+    let mut len: usize = 0;
+    // Row 2 is there; rows 40 and 42 are made by their programs, and
+    // row 41 without its program, which is not asked to run there.
+    for (program, row, on_insert, output, after) in [
+      (counter, 2, 1, Some(IC_OP_TYPE_UPDATE), "25\t7"),
+      (counter, 40, 1, Some(IC_OP_TYPE_INSERT), "5\t7"),
+      (counter, 40, 1, Some(IC_OP_TYPE_UPDATE), "10\t7"),
+      (counter, 41, 0, None, "NULL\t7"),
+      (counter, 41, 0, Some(IC_OP_TYPE_UPDATE), "NULL\t7"),
+      (by_conds, 42, 1, None, "5\t7"),
+      (by_conds, 42, 1, None, "10\t7"),
+    ] {
+      let what = format!("row {}, on insert {}", row, on_insert);
+      assert_eq!(ic_apid_query_set_program(conn, query, program), 0);
+      let text = row.to_string();
+      let key = ic_apid_query_key_row(conn, query, &mut len);
+      put(key_rec, key, len, &[(id, text.as_str())]);
+      let values = ic_apid_query_attr_row(conn, query, &mut len);
+      put(key_rec, values, len, &[(id, text.as_str())]);
+      write.program_on_insert = on_insert;
+      let hint = ic_apid_conn_hint_for_key(conn, table, key_rec, key, len);
+      let mut trans: IcTransId = 0;
+      assert_eq!(
+        ic_apid_conn_start_transaction(conn, hint, table, &mut trans),
+        0
+      );
+      let ret = ic_apid_conn_write_key(conn, query, trans, &write);
+      assert_eq!(ret, 0, "define: {}", message(ret));
+      assert_eq!(ic_apid_conn_commit_transaction(conn, trans), 0);
+      let state = finish(conn, trans);
+      let said = ic_apid_query_error(conn, query);
+      assert_eq!(state, IC_COMMIT_STATE_COMMITTED, "{}: {}", what, said);
+      assert_eq!(said, 0, "{}", what);
+      let mut given: i64 = -1;
+      let has = ic_apid_query_output(conn, query, 0, &mut given);
+      assert_eq!(has, output.is_some(), "{}", what);
+      if let Some(output) = output {
+        assert_eq!(given, output, "{}", what);
+      }
+      let mut done: IcQueryId = 0;
+      while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
+      assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+      assert_eq!(capi_wr_row(row), Some(after.to_string()), "{}", what);
+    }
+
+    // Only a write can ask for its program on an insert.
+    write.kind = IC_WRITE_KIND_UPDATE;
+    write.program_on_insert = 1;
+    let key = ic_apid_query_key_row(conn, query, &mut len);
+    let hint = ic_apid_conn_hint_for_key(conn, table, key_rec, key, len);
+    let mut trans: IcTransId = 0;
+    assert_eq!(
+      ic_apid_conn_start_transaction(conn, hint, table, &mut trans),
+      0
+    );
+    assert_eq!(
+      ic_apid_conn_write_key(conn, query, trans, &write),
+      IC_ERROR_NOT_SUPPORTED
+    );
+    assert_eq!(ic_apid_conn_rollback_transaction(conn, trans), 0);
+    finish(conn, trans);
+    assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+
+    // Through an executor: row 43 is made by the counter, then found.
+    let mut options = std::mem::MaybeUninit::<IcExecutorOptions>::uninit();
+    ic_executor_options_init(
+      options.as_mut_ptr(),
+      std::mem::size_of::<IcExecutorOptions>(),
+    );
+    let options = options.assume_init();
+    let mut executor: *mut IcApidExecutor = std::ptr::null_mut();
+    assert_eq!(ic_apid_executor_start(global, &options, &mut executor), 0);
+    let mut submitter: *mut IcApidSubmitter = std::ptr::null_mut();
+    assert_eq!(ic_apid_executor_submitter(executor, &mut submitter), 0);
+    let mut etable: *mut IcTableDef = std::ptr::null_mut();
+    let ret = ic_apid_submitter_table_bind(
+      submitter,
+      db.as_ptr(),
+      table_name.as_ptr(),
+      &mut etable,
+    );
+    assert_eq!(ret, 0, "bind: {}", message(ret));
+    let mut ekey_rec: *mut IcRecord = std::ptr::null_mut();
+    assert_eq!(ic_record_create_default(etable, &id, 1, &mut ekey_rec), 0);
+    let mut plain: *mut IcOpShape = std::ptr::null_mut();
+    assert_eq!(
+      ic_op_shape_create(etable, ekey_rec, ekey_rec, &mut plain),
+      0
+    );
+    let mut counting: *mut IcOpShape = std::ptr::null_mut();
+    assert_eq!(ic_op_shape_with_program(plain, counter, &mut counting), 0);
+    let mut request: *mut IcRequest = std::ptr::null_mut();
+    assert_eq!(ic_request_create(&mut request), 0);
+    let mut op: u32 = 0;
+    assert_eq!(
+      ic_request_add_write(request, counting, IC_WRITE_KIND_WRITE, &mut op),
+      0
+    );
+    assert_eq!(ic_request_set_program_on_insert(request, op, 1), 0);
+    assert_eq!(
+      ic_request_set_program_on_insert(request, op + 1, 1),
+      IC_ERROR_NO_SUCH_FIELD
+    );
+    assert_eq!(
+      ic_request_set_program_on_insert(std::ptr::null_mut(), op, 1),
+      IC_ERROR_NULL_POINTER
+    );
+    let row = ic_request_key_row(request, op, &mut len);
+    put(ekey_rec, row, len, &[(id, "43")]);
+    let row = ic_request_attr_row(request, op, &mut len);
+    put(ekey_rec, row, len, &[(id, "43")]);
+    assert_eq!(ic_request_set_input(request, op, 0, 9), 0);
+    for (output, after) in
+      [(IC_OP_TYPE_INSERT, "9\t7"), (IC_OP_TYPE_UPDATE, "18\t7")]
+    {
+      let ret = ic_apid_submitter_execute(submitter, request);
+      assert_eq!(ret, 0, "write: {}", message(ret));
+      assert_eq!(ic_request_op_error(request, op), 0);
+      let mut given: i64 = -1;
+      assert!(ic_request_output(request, op, 0, &mut given));
+      assert_eq!(given, output);
+      assert_eq!(capi_wr_row(43), Some(after.to_string()));
+    }
+
+    ic_request_free(request);
+    ic_op_shape_free(counting);
+    ic_op_shape_free(plain);
+    ic_record_free(ekey_rec);
+    ic_table_def_free(etable);
+    ic_apid_submitter_free(submitter);
+    ic_apid_executor_free(executor);
+    ic_program_free(by_conds);
+    ic_program_free(counter);
+    assert_eq!(ic_apid_query_free(conn, query), 0);
+    ic_record_free(key_rec);
+    ic_table_def_free(table);
+    ic_apid_conn_free(conn);
+    ic_apid_global_free(global);
+  }
+}
+
 // ---- AUTO_INCREMENT ----
 
 /// The tables of the AUTO_INCREMENT test, made afresh: one with such a

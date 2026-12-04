@@ -107,6 +107,8 @@ use ic_apid::program::Cond;
 use ic_apid::program::Program;
 use ic_apid::program::ProgramBuilder;
 use ic_apid::program::Value;
+use ic_apid::program::IC_OP_TYPE_INSERT;
+use ic_apid::program::IC_OP_TYPE_UPDATE;
 use ic_apid::query::AbortOption;
 use ic_apid::query::QueryId;
 use ic_apid::query::QueryState;
@@ -18311,4 +18313,469 @@ fn out_a_scan_reads_back_what_its_program_gave_for_each_row() {
   assert_eq!(ops[1].output(0), None);
   assert_eq!(ops[2].output(0), Some(420));
   assert_eq!(ops[2].output(4), Some(13));
+}
+
+// ---- a program on a write (phase 11.17) ----
+
+/// Make and fill the `wr_api` table: ids 1 to 10, val ten times the
+/// id, n its default 7, and w NULL.
+fn fill_wr() -> Option<()> {
+  let mut values = String::new();
+  let mut id: i64 = 1;
+  while id <= 10 {
+    if id > 1 {
+      values.push(',');
+    }
+    values.push_str(&format!("({}, {})", id, id * 10));
+    id += 1;
+  }
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.wr_api;
+     CREATE TABLE {db}.wr_api (
+       id INT NOT NULL PRIMARY KEY, val INT,
+       n INT NOT NULL DEFAULT 7, w INT
+     ) ENGINE=NDB;
+     INSERT INTO {db}.wr_api (id, val) VALUES {values};",
+    db = IC_IT_DB,
+    values = values
+  ))?;
+  Some(())
+}
+
+/// What a write of `wr_api` is given: the row, the value of w it
+/// writes with the key, input 0, whether its program runs on an insert,
+/// and the columns it reads after.
+struct WrWrite<'a> {
+  id: i64,
+  w: i64,
+  input: i64,
+  on_insert: bool,
+  after: Option<&'a Record>,
+}
+
+/// Run `program` on a write of `wr_api`: the state the transaction
+/// ended in, the query, and the first error of the two.
+fn wr_run(
+  conn: &mut ApidConnection,
+  t: &Table,
+  program: &Arc<Program>,
+  write: &WrWrite<'_>,
+) -> (CommitState, QueryId, Option<i32>) {
+  let key_rec = record_over(t, &["id"]);
+  let attr_rec = record_over(t, &["id", "w"]);
+  let qid = conn
+    .create_query(&t.def, &key_rec, &attr_rec)
+    .expect("a query");
+  let query = conn.query_mut(qid).expect("the query");
+  query.set_program(Some(program)).expect("the program");
+  if program.inputs() != 0 {
+    query.set_input(0, write.input).expect("the input");
+  }
+  if write.after.is_some() {
+    query.set_reads_after(write.after).expect("reads after");
+  }
+  let id = write.id.to_string();
+  text_row::put_value(&key_rec, 0, &id, query.key_row_mut()).expect("id");
+  put_into(t, &attr_rec, query.attr_row_mut(), "id", &id);
+  put_into(
+    t,
+    &attr_rec,
+    query.attr_row_mut(),
+    "w",
+    &write.w.to_string(),
+  );
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  let args = WriteKeyArgs {
+    kind: WriteKind::Write,
+    program_on_insert: write.on_insert,
+    ..WriteKeyArgs::default()
+  };
+  conn.write_key(qid, tid, &args).expect("define the write");
+  conn.commit_transaction(tid).expect("commit");
+  let state = finish(conn, tid);
+  let mut error: Option<i32> = None;
+  if let Some(e) = conn.query(qid).expect("the query").error() {
+    error = Some(e.code);
+  }
+  if error.is_none() {
+    if let Some(e) = conn.transaction(tid).expect("the transaction").error() {
+      error = Some(e.code);
+    }
+  }
+  conn.close_transaction(tid).expect("close");
+  (state, qid, error)
+}
+
+/// Row `id` of `wr_api` as MySQL has it: val, n and w, or none.
+fn wr_row(id: i64) -> Option<String> {
+  let text = mysql(&format!(
+    "SELECT CONCAT_WS(',', IFNULL(val, 'NULL'), n, IFNULL(w, 'NULL'))
+     FROM {}.wr_api WHERE id = {}",
+    IC_IT_DB, id
+  ))
+  .expect("the row");
+  let text = text.trim();
+  if text.is_empty() {
+    return None;
+  }
+  Some(text.to_string())
+}
+
+/// The counter, an instruction at a time: output 0 the operation's
+/// type and output 1 the row's n; val = input 0 on a row that is new,
+/// and val + input 0 on one that was there.
+fn wr_counter(t: &Table) -> Arc<Program> {
+  let val = t.def.field_id("val").expect("val");
+  let n = t.def.field_id("n").expect("n");
+  let mut b = InstructionBuilder::new(&t.def);
+  let is_new = b.label();
+  b.load_op_type(0);
+  b.write_output(0, 0);
+  b.read_column(4, n);
+  b.write_output(1, 4);
+  b.set_integer(1, IC_OP_TYPE_INSERT);
+  b.read_input(2, 0);
+  b.jump_if(Cmp::Eq, 0, 1, is_new);
+  b.read_column(3, val);
+  b.add(2, 2, 3);
+  b.place(is_new);
+  b.write_column(val, 2);
+  b.accept();
+  b.finish().expect("the program")
+}
+
+#[test]
+fn wr_a_write_runs_its_program_on_a_row_that_is_there() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_wr().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "wr_api");
+  let val = t.def.field_id("val").expect("val");
+  let after_rec = record_over(&t, &["val", "n", "w"]);
+
+  // val = val + input 0, and the write's own value of w after it.
+  let mut b = InstructionBuilder::new(&t.def);
+  b.read_column(0, val);
+  b.read_input(1, 0);
+  b.add(2, 0, 1);
+  b.write_column(val, 2);
+  b.accept();
+  let adds = b.finish().expect("the program");
+  let mut write = WrWrite {
+    id: 1,
+    w: 99,
+    input: 5,
+    on_insert: false,
+    after: None,
+  };
+  let (state, _, error) = wr_run(&mut conn, &t, &adds, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(1).as_deref(), Some("15,7,99"));
+  // With columns read after, they are as the write left them.
+  write.after = Some(&after_rec);
+  write.w = 98;
+  let (state, qid, error) = wr_run(&mut conn, &t, &adds, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "val"), "20");
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "n"), "7");
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "w"), "98");
+  assert_eq!(wr_row(1).as_deref(), Some("20,7,98"));
+
+  // A row that is not there is inserted with the write's values alone:
+  // the program is left out, val has no value, and nothing is read
+  // after.
+  write.id = 50;
+  let (state, qid, error) = wr_run(&mut conn, &t, &adds, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert!(error.is_none(), "{:?}", error);
+  assert_eq!(conn.query(qid).expect("the query").result_len(), 0);
+  assert_eq!(wr_row(50).as_deref(), Some("NULL,7,98"));
+  // So are the outputs of a program that has them.
+  let counter = wr_counter(&t);
+  write.id = 51;
+  let (state, qid, error) = wr_run(&mut conn, &t, &counter, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert!(error.is_none(), "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), None);
+  assert_eq!(query.result_len(), 0);
+  assert_eq!(wr_row(51).as_deref(), Some("NULL,7,98"));
+  // The row now there, the same write runs the program: an update.
+  let (state, qid, error) = wr_run(&mut conn, &t, &counter, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), Some(IC_OP_TYPE_UPDATE));
+  assert_eq!(query.output(1), Some(7));
+  // val was NULL, and so is NULL + 5.
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "val"), "NULL");
+
+  // A program that refuses: the row that is there is left as it was,
+  // and one that is not is inserted, its program never asked.
+  let mut b = InstructionBuilder::new(&t.def);
+  b.refuse_with(6100);
+  let refuses = b.finish().expect("the program");
+  write.after = None;
+  write.id = 4;
+  let (state, _, error) = wr_run(&mut conn, &t, &refuses, &write);
+  assert_eq!(state, CommitState::RolledBack);
+  assert_eq!(error, Some(6100));
+  assert_eq!(wr_row(4).as_deref(), Some("40,7,NULL"));
+  write.id = 52;
+  let (state, _, error) = wr_run(&mut conn, &t, &refuses, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(52).as_deref(), Some("NULL,7,98"));
+
+  // By conditions: val = val + input 0 where val < 100.
+  let mut b = ProgramBuilder::new(&t.def);
+  let v = b.column(val);
+  let hundred = b.integer(100);
+  let top = b.compare(Cmp::Lt, v, hundred);
+  let given = b.input(0);
+  let sum = b.add(v, given);
+  b.assign(val, sum);
+  let program = b.finish(Some(top)).expect("the program");
+  write.id = 6;
+  write.input = 30;
+  let (state, _, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(6).as_deref(), Some("90,7,98"));
+  let (state, _, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(6).as_deref(), Some("120,7,98"));
+  // 120 is not below 100: refused, as an update would be.
+  let (state, _, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::RolledBack);
+  assert_eq!(error, Some(6000));
+  assert_eq!(wr_row(6).as_deref(), Some("120,7,98"));
+  assert_eq!(conn.unexpected(), 0);
+}
+
+#[test]
+fn wr_a_write_runs_its_program_on_the_row_it_inserts_when_asked() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_wr().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "wr_api");
+  let val = t.def.field_id("val").expect("val");
+  let n = t.def.field_id("n").expect("n");
+  let after_rec = record_over(&t, &["val", "n", "w"]);
+  let counter = wr_counter(&t);
+
+  // A new row: the program finds an insert and the row's defaults, and
+  // what it writes is in the row with the write's values.
+  let mut write = WrWrite {
+    id: 60,
+    w: 99,
+    input: 5,
+    on_insert: true,
+    after: Some(&after_rec),
+  };
+  let (state, qid, error) = wr_run(&mut conn, &t, &counter, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), Some(IC_OP_TYPE_INSERT));
+  assert_eq!(query.output(1), Some(7));
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "val"), "5");
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "n"), "7");
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "w"), "99");
+  assert_eq!(wr_row(60).as_deref(), Some("5,7,99"));
+  // The same write again finds the row: an update, which adds.
+  write.input = 8;
+  let (state, qid, error) = wr_run(&mut conn, &t, &counter, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), Some(IC_OP_TYPE_UPDATE));
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "val"), "13");
+  assert_eq!(wr_row(60).as_deref(), Some("13,7,99"));
+  // And on a row that was there from the start.
+  write.id = 2;
+  write.after = None;
+  let (state, qid, error) = wr_run(&mut conn, &t, &counter, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), Some(IC_OP_TYPE_UPDATE));
+  assert_eq!(wr_row(2).as_deref(), Some("28,7,99"));
+
+  // A column with no default is NULL in a new row: the sum is NULL,
+  // and that is what is written.
+  let mut b = InstructionBuilder::new(&t.def);
+  b.read_column(0, val);
+  b.read_input(1, 0);
+  b.add(2, 0, 1);
+  b.write_column(val, 2);
+  b.accept();
+  let adds = b.finish().expect("the program");
+  write.id = 61;
+  let (state, _, error) = wr_run(&mut conn, &t, &adds, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(61).as_deref(), Some("NULL,7,99"));
+
+  // A program that refuses an insert: no row is made; where the row is
+  // there it passes.
+  let mut b = InstructionBuilder::new(&t.def);
+  let passes = b.label();
+  b.load_op_type(0);
+  b.set_integer(1, IC_OP_TYPE_UPDATE);
+  b.jump_if(Cmp::Eq, 0, 1, passes);
+  b.refuse_with(6100);
+  b.place(passes);
+  b.accept();
+  let only_update = b.finish().expect("the program");
+  write.id = 62;
+  let (state, _, error) = wr_run(&mut conn, &t, &only_update, &write);
+  assert_eq!(state, CommitState::RolledBack);
+  assert_eq!(error, Some(6100));
+  assert_eq!(wr_row(62), None);
+  write.id = 3;
+  write.w = 42;
+  let (state, _, error) = wr_run(&mut conn, &t, &only_update, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(3).as_deref(), Some("30,7,42"));
+
+  // By conditions: val = input 0 on an insert, val + input 0 on a row
+  // that was there, and output 0 the row's n.
+  let mut b = ProgramBuilder::new(&t.def);
+  let v = b.column(val);
+  let given = b.input(0);
+  let sum = b.add(v, given);
+  let is_new = b.inserts();
+  let was_there = b.not(is_new);
+  b.assign_if(val, given, is_new);
+  b.assign_if(val, sum, was_there);
+  let default = b.column(n);
+  b.output(0, default);
+  let program = b.finish(None).expect("the program");
+  write.id = 63;
+  write.input = 11;
+  let (state, qid, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(conn.query(qid).expect("the query").output(0), Some(7));
+  assert_eq!(wr_row(63).as_deref(), Some("11,7,42"));
+  let (state, _, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(63).as_deref(), Some("22,7,42"));
+  // Not asked to run on an insert, it never finds one.
+  write.on_insert = false;
+  let (state, _, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(63).as_deref(), Some("33,7,42"));
+  write.id = 64;
+  let (state, qid, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(conn.query(qid).expect("the query").output(0), None);
+  assert_eq!(wr_row(64).as_deref(), Some("NULL,7,42"));
+
+  // Only a write with a program can ask for it on an insert.
+  let key_rec = record_over(&t, &["id"]);
+  let attr_rec = record_over(&t, &["id", "w"]);
+  for (kind, has_program) in [
+    (WriteKind::Update, true),
+    (WriteKind::Insert, true),
+    (WriteKind::Delete, true),
+    (WriteKind::Write, false),
+  ] {
+    let qid = conn
+      .create_query(&t.def, &key_rec, &attr_rec)
+      .expect("a query");
+    let query = conn.query_mut(qid).expect("the query");
+    if has_program {
+      query.set_program(Some(&only_update)).expect("the program");
+    }
+    text_row::put_value(&key_rec, 0, "9", query.key_row_mut()).expect("id");
+    put_into(&t, &attr_rec, query.attr_row_mut(), "id", "9");
+    put_into(&t, &attr_rec, query.attr_row_mut(), "w", "1");
+    let tid = conn
+      .start_transaction(TransactionHint::Any, Some(&t.def))
+      .expect("a transaction");
+    let args = WriteKeyArgs {
+      kind,
+      program_on_insert: true,
+      ..WriteKeyArgs::default()
+    };
+    let e = conn.write_key(qid, tid, &args).expect_err("refused");
+    assert_eq!(e.code, err::IC_ERROR_NOT_SUPPORTED, "{:?}", kind);
+    conn.rollback_transaction(tid).expect("roll back");
+    finish(&mut conn, tid);
+    conn.close_transaction(tid).expect("close");
+  }
+  // And an insert takes no program at all.
+  let qid = conn
+    .create_query(&t.def, &key_rec, &attr_rec)
+    .expect("a query");
+  let query = conn.query_mut(qid).expect("the query");
+  query.set_program(Some(&only_update)).expect("the program");
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  let args = WriteKeyArgs {
+    kind: WriteKind::Insert,
+    ..WriteKeyArgs::default()
+  };
+  let e = conn.write_key(qid, tid, &args).expect_err("refused");
+  assert_eq!(e.code, err::IC_ERROR_NOT_SUPPORTED);
+  conn.rollback_transaction(tid).expect("roll back");
+  finish(&mut conn, tid);
+  conn.close_transaction(tid).expect("close");
+  assert_eq!(wr_row(9).as_deref(), Some("90,7,NULL"));
+  assert_eq!(conn.unexpected(), 0);
+}
+
+#[test]
+fn wr_an_executors_write_runs_its_program_on_an_insert_when_asked() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_wr().is_none() {
+    return;
+  }
+  let executor = executor_with(&cluster, 8, 8);
+  let mut submitter = executor.submitter();
+  let te = bind_through(&submitter, "wr_api");
+  let counter = wr_counter(&te);
+  let key_rec = record_over(&te, &["id"]);
+  let attr_rec = record_over(&te, &["id", "w"]);
+  let shape = OpShape::new(&te.def, &key_rec, &attr_rec)
+    .expect("a shape")
+    .with_program(&counter)
+    .expect("with the program");
+  // Row 7 is there; row 80 is new, once with the program and row 81
+  // without.
+  let mut request = Request::new();
+  for (id, on_insert) in [(7i64, true), (80, true), (81, false)] {
+    let mut op = KeyOp::write(&shape, WriteKind::Write);
+    op.set_program_on_insert(on_insert);
+    op.set_input(0, 4).expect("the input");
+    let id = id.to_string();
+    text_row::put_value(&key_rec, 0, &id, op.key_row_mut()).expect("id");
+    put_into(&te, &attr_rec, op.attr_row_mut(), "id", &id);
+    put_into(&te, &attr_rec, op.attr_row_mut(), "w", "1");
+    request.push(op);
+  }
+  submitter.execute(&mut request).expect("run the request");
+  let ops = request.ops();
+  assert!(ops[0].error().is_none(), "{:?}", ops[0].error());
+  assert_eq!(ops[0].output(0), Some(IC_OP_TYPE_UPDATE));
+  assert!(ops[1].error().is_none(), "{:?}", ops[1].error());
+  assert_eq!(ops[1].output(0), Some(IC_OP_TYPE_INSERT));
+  assert_eq!(ops[1].output(1), Some(7));
+  assert!(ops[2].error().is_none(), "{:?}", ops[2].error());
+  assert_eq!(ops[2].output(0), None);
+  assert_eq!(wr_row(7).as_deref(), Some("74,7,1"));
+  assert_eq!(wr_row(80).as_deref(), Some("4,7,1"));
+  assert_eq!(wr_row(81).as_deref(), Some("NULL,7,1"));
 }

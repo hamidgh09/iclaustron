@@ -168,6 +168,10 @@ pub const IC_INSN_COPY_TO_MEMORY: u32 = 59;
 /// R2 = the two bytes of memory at R1 as a length, the low one first.
 /// Its number plus 64 writes R2 there as one.
 pub const IC_INSN_LOAD_SIZE: u32 = 60;
+/// R1 = the type of the operation the program runs for, never NULL:
+/// [`key_ops::IC_OP_INSERT`](crate::key_ops::IC_OP_INSERT) for a write
+/// whose row is new, `IC_OP_UPDATE` for one whose row was there.
+pub const IC_INSN_LOAD_OP_TYPE: u32 = 61;
 /// R2 bytes of memory at R1 = 0: number 61, another instruction's,
 /// plus 64.
 pub const IC_INSN_ZERO_MEMORY: u32 = 125;
@@ -607,6 +611,12 @@ impl ProgramWriter {
     }
     let word = insn_word(IC_INSN_WRITE_OUTPUT) | r1(reg) | field(output);
     self.push(word);
+  }
+
+  /// R`reg` = the type of the operation the program runs for.
+  pub fn load_op_type(&mut self, reg: u32) {
+    self.check_reg(reg);
+    self.push(insn_word(IC_INSN_LOAD_OP_TYPE) | r1(reg));
   }
 
   /// R`dest` = R`a` + R`b`.
@@ -1566,6 +1576,20 @@ mod tests {
     w.accept();
     let e = w.finish().expect_err("register");
     assert_eq!(e.code, err::IC_ERROR_CONDITION_TOO_COMPLEX);
+  }
+
+  #[test]
+  fn the_operations_type_is_loaded_into_a_register() {
+    // LOAD_OP_TYPE is 61 with bit 15 clear, the register in bits 6-8.
+    let mut w = ProgramWriter::new();
+    w.load_op_type(3);
+    w.accept();
+    w.finish().expect("finish");
+    assert_eq!(w.words(), [(3 << 6) | 61, 0x12]);
+    let mut w = ProgramWriter::new();
+    w.load_op_type(8);
+    w.accept();
+    assert!(w.finish().is_err());
   }
 
   #[test]
