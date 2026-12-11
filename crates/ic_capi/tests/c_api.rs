@@ -2195,6 +2195,10 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
       0
     );
     assert_eq!(ic_program_refuse_unless(builder, above, 6002), 0);
+    // A check the other way round, which no row gets to: one with a
+    // val below input 1 has missed the check before.
+    let under = ic_program_compare(builder, IC_CMP_LT, column, low);
+    assert_eq!(ic_program_refuse_if(builder, under, 6003), 0);
     let one = ic_program_integer(builder, 1);
     let sum = ic_program_add(builder, column, one);
     assert_eq!(ic_program_assign(builder, val, sum), 0);
@@ -2211,6 +2215,10 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
     assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
     assert_eq!(
       ic_program_refuse_unless(std::ptr::null_mut(), below, 6001),
+      IC_ERROR_NULL_POINTER
+    );
+    assert_eq!(
+      ic_program_refuse_if(std::ptr::null_mut(), below, 6001),
       IC_ERROR_NULL_POINTER
     );
     ic_program_builder_free(builder);

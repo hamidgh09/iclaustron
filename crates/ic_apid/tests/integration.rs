@@ -12463,6 +12463,61 @@ fn refuse_a_check_and_the_condition_each_keep_their_code() {
     db = db
   ));
   assert_eq!(rows, 3, "only the row that passed both was updated");
+
+  // A check the other way round: if balance < 5 refuse with 6003,
+  // and note = 1. Row 1, left with 0, is refused, row 2 with 10 is
+  // not, and neither is row 4, whose NULL balance is not known to be
+  // below 5.
+  let note = t.def.field_id("note").expect("note");
+  let mut b = ProgramBuilder::new(&t.def);
+  let held = b.column(balance);
+  let five = b.integer(5);
+  let little = b.compare(Cmp::Lt, held, five);
+  b.refuse_if(little, 6003);
+  let one = b.integer(1);
+  b.assign(note, one);
+  let program = b.finish(None).expect("the program");
+  assert!(program.own_codes());
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  for option in [AbortOption::Default, AbortOption::IgnoreError] {
+    let (_, qe, te) = loop_update(&mut conn, &t, &key_rec, guarded, 1, option);
+    assert!(loop_said(6003, qe, te), "row 1: {:?} {:?}", qe, te);
+  }
+  for id in [2i64, 4] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+    assert!(qe.is_none(), "row {}: {:?}", id, qe);
+  }
+  // Unless balance >= 5 refuse with 6004, and note = 2: the same test
+  // turned round refuses row 4 too, a NULL being no balance of 5.
+  let mut b = ProgramBuilder::new(&t.def);
+  let held = b.column(balance);
+  let five = b.integer(5);
+  let enough = b.compare(Cmp::Ge, held, five);
+  b.refuse_unless(enough, 6004);
+  let two = b.integer(2);
+  b.assign(note, two);
+  let program = b.finish(None).expect("the program");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  for id in [1i64, 4] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+    assert!(loop_said(6004, qe, te), "row {}: {:?} {:?}", id, qe, te);
+  }
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 2, AbortOption::Default);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  let rows = count_of(&format!(
+    "SELECT COUNT(*) FROM {db}.ref_api WHERE (id = 1 AND note = 0) \
+     OR (id = 2 AND note = 2) OR (id = 3 AND note = 0) \
+     OR (id = 4 AND note = 1)",
+    db = db
+  ));
+  assert_eq!(rows, 4, "each row has the note of the last check it passed");
 }
 
 #[test]

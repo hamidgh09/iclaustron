@@ -7458,6 +7458,32 @@ pub unsafe extern "C" fn ic_program_refuse_unless(
   })
 }
 
+/// A check as `ic_program_refuse_unless` makes one, the other way
+/// round: if `cond` is true the program refuses the row with `code`.
+/// The two differ for a condition that is unknown, from a NULL: such a
+/// row passes this check, where `ic_program_refuse_unless` of the
+/// condition's NOT, unknown too, refuses it.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_refuse_if(
+  builder: *mut IcProgramBuilder,
+  cond: IcProgramCond,
+  code: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let b = match unsafe { builder_of(builder) } {
+    Some(b) => b,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  guarded(|| {
+    b.refuse_if(Cond::from_u32(cond), code);
+    0
+  })
+}
+
 /// A scan stops in a fragment after the first row there that passes the
 /// program's condition and has `cond` true: the row is returned and is
 /// its fragment's last. The scan's other fragments go on, each to a

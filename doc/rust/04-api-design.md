@@ -1220,7 +1220,9 @@ between them, without subroutine ids for the caller to keep:
   program refuses with when it does not; another code fails the finish
   (`IC_ERROR_BAD_PROGRAM`). The checks come first, in the order given,
   then the condition and the assignments, and unknown counts as
-  missed, as for the condition. A check's code is not rewritten as the
+  missed, as for the condition. `refuse_if(cond, code)` (2026-12-11)
+  is the check the other way round, refusing where the condition is
+  true, so a row whose condition is unknown passes it. A check's code is not rewritten as the
   program goes out: the operation fails with it under either abort
   option, and the option alone decides whether the transaction goes
   too. `Program::own_codes()` says a program has checks; a scan
@@ -1428,7 +1430,7 @@ seen by the author: its names and its shape are Q22.
   the bytes copied; what is in a register when the program runs is
   the program's, and the data node's to refuse (chapter 05 §9.2). Two
   things it does not refuse and stops on are the user guide's to
-  warn of, and Q23.
+  warn of (chapter 10, decided 2026-12-11).
 - **Labels**: `label()` hands out a `Label`, `place(label)` puts it
   before the next instruction, once. A jump may come before or after
   its label is placed; one after goes backwards. A `Label` carries
@@ -1942,7 +1944,8 @@ executor: `ic_op_shape_with_program(shape, program, &out)`,
 the caller frees; `ic_request_set_input(req, op, n, value)`,
 `ic_request_after_row(req, op, &len)`,
 `ic_scan_reader_set_input(reader, n, value)`. Checks (phase 11.5):
-`ic_program_refuse_unless(b, cond, code)`, with `IC_NDB_ERROR_OWN_FIRST`
+`ic_program_refuse_unless(b, cond, code)` and
+`ic_program_refuse_if(b, cond, code)`, with `IC_NDB_ERROR_OWN_FIRST`
 (6001) and `IC_NDB_ERROR_OWN_LAST` (6999). `IC_NDB_ERROR_CONDITION`
 (6000), `IC_ERROR_CONDITION_TOO_COMPLEX` (7130),
 `IC_ERROR_NOT_COMPARABLE` (7164), `IC_ERROR_BAD_PROGRAM` (7165),

@@ -4343,6 +4343,21 @@ int32_t ic_program_refuse_unless(IC_PROGRAM_BUILDER *builder,
                                  uint32_t code);
 
 /*
+ A check as `ic_program_refuse_unless` makes one, the other way
+ round: if `cond` is true the program refuses the row with `code`.
+ The two differ for a condition that is unknown, from a NULL: such a
+ row passes this check, where `ic_program_refuse_unless` of the
+ condition's NOT, unknown too, refuses it.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+int32_t ic_program_refuse_if(IC_PROGRAM_BUILDER *builder,
+                             IC_PROGRAM_COND cond,
+                             uint32_t code);
+
+/*
  A scan stops in a fragment after the first row there that passes the
  program's condition and has `cond` true: the row is returned and is
  its fragment's last. The scan's other fragments go on, each to a

@@ -283,12 +283,14 @@ struct Assignment {
   condition: Option<Cond>,
 }
 
-/// A condition the row must meet, and the code of the application's
-/// own the program refuses with when it does not.
+/// A condition of a row, and the code of the application's own the
+/// program refuses with: where the condition is true (`when`), or
+/// where it is not.
 #[derive(Debug)]
 struct Check {
   condition: Cond,
   code: u16,
+  when: bool,
 }
 
 /// A condition and assignments being built over a table, compiled by
@@ -562,6 +564,19 @@ impl ProgramBuilder {
   /// its abort option. A program with checks is for key operations: a
   /// scan refuses it (`IC_ERROR_NOT_SUPPORTED`).
   pub fn refuse_unless(&mut self, condition: Cond, code: u32) {
+    self.push_check(condition, code, false);
+  }
+
+  /// A check as [`refuse_unless`](Self::refuse_unless) makes one, the
+  /// other way round: if `condition` is true the program refuses the
+  /// row with `code`. The two differ for a condition that is unknown,
+  /// from a NULL: such a row passes this check, where
+  /// `refuse_unless` of the condition's NOT, unknown too, refuses it.
+  pub fn refuse_if(&mut self, condition: Cond, code: u32) {
+    self.push_check(condition, code, true);
+  }
+
+  fn push_check(&mut self, condition: Cond, code: u32, when: bool) {
     self.check_cond(condition);
     if code < u32::from(interp::IC_REFUSE_OWN_FIRST)
       || code > u32::from(interp::IC_REFUSE_OWN_LAST)
@@ -572,6 +587,7 @@ impl ProgramBuilder {
     self.checks.push(Check {
       condition,
       code: code as u16,
+      when,
     });
   }
 
@@ -683,7 +699,7 @@ impl ProgramBuilder {
     for check in &self.checks {
       let tree = c.normalize(check.condition, false, 0)?;
       let to = c.w.new_label();
-      c.cond(&tree, to, false)?;
+      c.cond(&tree, to, check.when)?;
       missed.push(to);
     }
     match top {
@@ -2852,6 +2868,79 @@ mod tests {
     );
     assert!(p.own_codes());
     assert!(!p.writes());
+  }
+
+  #[test]
+  fn a_check_refuses_where_its_condition_is_true_when_asked() {
+    // If val > 100 refuse with 6001: the test jumps to the REFUSE
+    // where it holds, and a NULL val goes on to the ACCEPT.
+    let mut f = Fixture::new();
+    let above = f.compare_int(Cmp::Gt, VAL, 100);
+    f.b.refuse_if(above, 6001);
+    let p = f.b.finish(None).expect("finish");
+    assert_eq!(p.words().len(), 5);
+    assert_eq!(p.words()[3], 0x12);
+    assert_eq!(p.words()[4], 0x1771_0013);
+    assert!(p.own_codes());
+    // Over conditions of every shape and rows with NULLs: a row is
+    // refused by `refuse_if` where the condition is true, and by
+    // `refuse_unless` where it is not, an unknown one among them.
+    let domain: [Option<i64>; 4] = [None, Some(-1), Some(0), Some(2)];
+    let mut rows: Vec<Row> = Vec::new();
+    for val in domain {
+      for n in [-1, 0, 2] {
+        for w in domain {
+          let mut row: Row = [None; 7];
+          row[ID as usize] = Some(0);
+          row[VAL as usize] = val;
+          row[N as usize] = Some(n);
+          row[W as usize] = w;
+          rows.push(row);
+        }
+      }
+    }
+    let mut g = Gen {
+      state: 0x1234_5678_9ABC_DEF1,
+    };
+    let inputs = [1i64; 16];
+    let mut unknown: u32 = 0;
+    let mut round: u32 = 0;
+    while round < 200 {
+      round += 1;
+      let when = round % 2 == 0;
+      let mut f = Fixture::new();
+      let c = g.cond(&mut f, 0);
+      if when {
+        f.b.refuse_if(c, 6001);
+      } else {
+        f.b.refuse_unless(c, 6001);
+      }
+      let program = match f.b.finish(None) {
+        Ok(program) => program,
+        Err(e) if e.code == err::IC_ERROR_CONDITION_TOO_COMPLEX => continue,
+        Err(e) => panic!("round {}: error {}", round, e.code),
+      };
+      for row in &rows {
+        let (accepted, _) = run(program.words(), row, &inputs)
+          .unwrap_or_else(|e| panic!("round {}: {}", round, e));
+        let truth = truth_of(&f.b, c, row, &inputs);
+        if truth.is_none() {
+          unknown += 1;
+          assert_eq!(accepted, when, "round {}, row {:?}", round, row);
+        }
+        let refused = (truth == Some(true)) == when;
+        assert_eq!(accepted, !refused, "round {}, row {:?}", round, row);
+      }
+    }
+    assert!(unknown > 100, "{}", unknown);
+    // A code that is not the application's is refused here too.
+    let mut f = Fixture::new();
+    let above = f.compare_int(Cmp::Gt, VAL, 100);
+    f.b.refuse_if(above, 6000);
+    assert_eq!(
+      f.b.finish(None).expect_err("code").code,
+      err::IC_ERROR_BAD_PROGRAM
+    );
   }
 
   #[test]

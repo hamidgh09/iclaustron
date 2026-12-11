@@ -620,7 +620,8 @@ bottom-up, each giving an id, and compiles them into a program:
   the last whose condition is true stands;
 - checks, for a key operation: `refuse_unless(cond, code)`, a condition
   the row must meet and the code of your own the operation fails with
-  when it does not ("Checks" below);
+  when it does not, and `refuse_if(cond, code)`, a condition the row
+  must not meet ("Checks" below);
 - outputs: `output(n, value)`, a number the program gives back to the
   operation that ran it ("Outputs" below);
 - a place to stop, for a scan: `stop_after(cond)`, the row after which
@@ -707,6 +708,14 @@ made in the order given, before the program's condition and its
 assignments, and the operation fails with the code of the first its row
 misses, so the application knows which without reading the row. A
 check that is unknown, from a NULL, is missed.
+
+`b.refuse_if(cond, code)` (`ic_program_refuse_if`) is the check the
+other way round: the operation fails with the code if the condition is
+true. The two differ for a NULL. With a `balance` that is NULL,
+`refuse_if(balance < 5)` lets the row through, since it is not known
+to be below 5, and `refuse_unless(balance >= 5)` refuses it, since it
+is not known to be 5 or more. Use the one whose answer for a NULL is
+the one you want.
 
 ```rust
 // Take input 1 from val, if the row's code is input 0 and val is enough.

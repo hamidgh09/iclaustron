@@ -2372,7 +2372,7 @@ for it (chapter 05 §9.4).
   its jumps is too far, which said `IC_ERROR_RECORD_SIZE_TOO_BIG`
   before, with a unit test at the limit; 886, the data node's limit on
   what a program runs on a row, is in the error table and the user
-  guide (Q21).
+  guide (chapter 10, decided 2026-12-11).
 - The `conditional_update` example, in Rust and in C, takes an amount
   from a row only if it is the caller's and holds enough, and is told
   6001 or 6002.
@@ -2601,7 +2601,8 @@ reference API's builder has. Not yet seen by the author (Q22).
   writes a part through the header.
 - Found, twice, by a test that stopped both data nodes of the
   cluster: an append past the column's size is taken, and a part
-  written into a NULL column stops the commit (chapter 05 §9.2; Q23).
+  written into a NULL column stops the commit (chapter 05 §9.2;
+  chapter 10, decided 2026-12-11).
   Neither is tried any more, and the user guide warns of both.
 - Not in it: the reference API's conversions between numbers and
   text, its searches and its sort; an example.
@@ -2758,6 +2759,11 @@ row it inserts. A plain insert takes no program there either.
   its last run's. A `Label` (11.5) carries its builder's 64-bit
   identity beside the 16-bit mark, which builders share after
   65 534 of them; the C API's number keeps the mark alone.
+- `refuse_if(cond, code)` (2026-12-11, was Q20): a check of 11.5 that
+  refuses where its condition is true, its jump taken on true where
+  `refuse_unless` takes it on not true; `ic_program_refuse_if` in C.
+  A row whose condition is unknown passes it, seen on a NULL column
+  on the cluster.
 - Not in it: a program on a write through a unique index or of a row
   with blob values, which run no program; the instructions that work
   in memory on a new row's columns, which are mostly NULL there and
