@@ -115,6 +115,7 @@
 |---|---|
 | An application's refusal codes (was Q18) | 6001 to 6999. 6000 stays the library's, for a missed condition, as built in phase 11.5; a program brought over from the reference API renumbers its 6000 |
 | The two memory instructions that stop a data node (was Q23) | offered, as the reference API offers them, with the warning in the user guide: `append_column_from_memory` of more than the column has room for, and `write_column_part` into a NULL column (phase 11.12). The data node is to be fixed in a task of its own |
+| A check in a scan's program (was Q19) | no, as built: a scan refuses a program with checks (`IC_ERROR_NOT_SUPPORTED`), since the data node would end the whole scan on such a code where a row was meant to be passed over. A scan that is to stop at a row has `stop_after` and `accept_last` (phase 11.15), which end a fragment without a code. To be opened if an application wants a scan ended with a code of its own |
 | A check that refuses where its condition is true (was Q20) | `refuse_if(cond, code)` beside `refuse_unless`, and `ic_program_refuse_if` in C: a row whose condition is unknown, from a NULL, passes it |
 | A program that can run past what the data node runs on a row (was Q21) | left to the data node, as built: the finish limits a program's words and terms, not what runs, and the operation fails with 886. With loops no count of the longest path can be made, and a count without them refuses programs whose rows never take it |
 
@@ -125,6 +126,5 @@ you object.
 
 | # | Question | Recommendation / how to resolve |
 |---|---|---|
-| Q19 | May a check stand in a scan's program, to end the scan with its code (phase 11.5)? | No, as built: a scan refuses a program with checks (`IC_ERROR_NOT_SUPPORTED`). Open it if an application wants a scan that stops at a row. |
 | Q22 | The second builder (phase 11.6): is `InstructionBuilder`, with registers by number and `label`/`place`/`jump`, the shape and the names wanted, beside the `ProgramBuilder` and not as loops within it? And `refuse_unless` (11.5), `refuse`, `refuse_with`, and the bitwise `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shift_left`, `shift_right` with their `_integer` forms (11.7), `multiply`, `divide`, `remainder` (11.8), and `like`, `not_like`, `jump_if_like`, `jump_if_not_like` (11.9), `copy`, `jump_if_integer` and the memory methods with `MemoryWidth` (11.10 to 11.12): are those the names? | For the reviewers of the pull request that brings it; as built until they say: a tree of conditions has no way back, so loops went to a builder of their own, which is also where the rest of the data node's instructions can be offered one at a time. A rename later changes the Rust API and the C header. |
 | Q6 | Which non-C/C++ languages get a smoke-test binding (later since 2026-10-20; phase 10 from 2026-10-08, phase 7 before)? | Suggest Python (`ctypes`) and Java (Panama) as the two that matter to RonDB users; Go and Node if cheap. |
