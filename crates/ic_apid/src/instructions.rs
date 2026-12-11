@@ -45,7 +45,7 @@
 //! What is wrong is kept as the builder's error until the finish, as
 //! the other builder keeps it.
 
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -69,34 +69,47 @@ use crate::program::Program;
 use crate::program::ProgramParts;
 use crate::record::Record;
 
-/// The builders made so far, for the next one's mark.
-static IC_BUILDERS_MADE: AtomicU32 = AtomicU32::new(0);
+/// The builders made so far; the next one's identity is one more, so
+/// no two builders of a process share one.
+static IC_BUILDERS_MADE: AtomicU64 = AtomicU64::new(0);
 
 /// The marks a builder may have: 16 bits, without 0, which no label
 /// has, and without the last, which with the last label would be the
 /// C API's `IC_PROGRAM_NONE`.
-const IC_BUILDER_MARKS: u32 = 0xFFFE;
+const IC_BUILDER_MARKS: u64 = 0xFFFE;
 /// The labels a builder hands out at most; a program has fewer words
 /// than twice this.
 const IC_MAX_LABELS: usize = 0x1_0000;
 
 /// A place in a program that jumps go to, handed out by its builder
-/// before it is placed, and good in that builder only: its number
-/// carries its builder's mark, so that one from another builder is
-/// refused where it is used and not taken for a label of this one.
+/// before it is placed, and good in that builder only: it carries its
+/// builder's identity, which no other builder of the process has, so
+/// that one from another builder is refused where it is used and not
+/// taken for a label of this one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Label(u32);
+pub struct Label {
+  /// The builder it is of; 0 for one named by its number alone.
+  owner: u64,
+  /// Its builder's mark above its number in the builder.
+  code: u32,
+}
 
 impl Label {
-  /// The label a number names, as the C API passes one.
+  /// The label a number names, as the C API passes one. A number has
+  /// room for its builder's 16-bit mark only, which builders share
+  /// once 65,534 were made between them: such a label is known for
+  /// another builder's by its mark, and not past that.
   pub fn from_u32(number: u32) -> Label {
-    Label(number)
+    Label {
+      owner: 0,
+      code: number,
+    }
   }
 
   /// The label's number: its builder's mark above its number in the
   /// builder.
   pub fn as_u32(self) -> u32 {
-    self.0
+    self.code
   }
 }
 
@@ -138,7 +151,10 @@ pub struct InstructionBuilder {
   w: ProgramWriter,
   /// Where the `REFUSE` words of [`refuse`](Self::refuse) are.
   refusals: Vec<u32>,
-  /// The mark its labels carry, 1 to [`IC_BUILDER_MARKS`].
+  /// Its identity, from 1, which its labels carry.
+  id: u64,
+  /// The mark the numbers of its labels carry, 1 to
+  /// [`IC_BUILDER_MARKS`]: its identity as far as 16 bits hold it.
   mark: u32,
   /// The labels a jump goes to, a flag each.
   used: Vec<bool>,
@@ -160,12 +176,13 @@ impl InstructionBuilder {
   pub fn new(table: &Arc<TableDef>) -> InstructionBuilder {
     let mut w = ProgramWriter::new();
     w.allow_backward();
+    let made = IC_BUILDERS_MADE.fetch_add(1, Ordering::Relaxed);
     InstructionBuilder {
       table: Arc::clone(table),
       w,
       refusals: Vec::new(),
-      mark: 1
-        + IC_BUILDERS_MADE.fetch_add(1, Ordering::Relaxed) % IC_BUILDER_MARKS,
+      id: made + 1,
+      mark: 1 + (made % IC_BUILDER_MARKS) as u32,
       used: Vec::new(),
       inputs: 0,
       writes: false,
@@ -190,11 +207,14 @@ impl InstructionBuilder {
     let number = self.used.len();
     if number >= IC_MAX_LABELS {
       self.fail(err::IC_ERROR_CONDITION_TOO_COMPLEX);
-      return Label(0);
+      return Label::from_u32(0);
     }
     self.used.push(false);
     self.w.new_label();
-    Label((self.mark << 16) | number as u32)
+    Label {
+      owner: self.id,
+      code: (self.mark << 16) | number as u32,
+    }
   }
 
   /// Place `label` before the next instruction.
@@ -1053,10 +1073,15 @@ impl InstructionBuilder {
   }
 
   /// The writer's label behind `label`, if it is this builder's: its
-  /// mark is ours and its number one handed out.
+  /// builder is this one, or it names none and its mark is ours, and
+  /// its number is one handed out.
   fn place_for(&self, label: Label) -> Option<Place> {
-    let number = label.0 & 0xFFFF;
-    if label.0 >> 16 != self.mark || number as usize >= self.used.len() {
+    let number = label.code & 0xFFFF;
+    let ours = label.owner == self.id || label.owner == 0;
+    if !ours
+      || label.code >> 16 != self.mark
+      || number as usize >= self.used.len()
+    {
       return None;
     }
     Some(Place::from_u32(number))
@@ -1108,7 +1133,7 @@ impl InstructionBuilder {
         return None;
       }
     };
-    self.used[(to.0 & 0xFFFF) as usize] = true;
+    self.used[(to.code & 0xFFFF) as usize] = true;
     Some(place)
   }
 
@@ -2345,6 +2370,24 @@ mod tests {
     b.place(theirs);
     b.accept();
     assert_eq!(b.finish().expect_err("another's label placed").code, bad);
+    // Nor is one of a builder that has our mark, as one made 65,534
+    // builders after it has; by its number alone it is.
+    let mut b = InstructionBuilder::new(&test_table());
+    b.mark = other.mark;
+    let ours = b.label();
+    assert_eq!(theirs.as_u32(), ours.as_u32());
+    assert_ne!(theirs, ours);
+    b.jump(theirs);
+    b.place(ours);
+    b.accept();
+    assert_eq!(b.finish().expect_err("a label of our mark").code, bad);
+    let mut b = InstructionBuilder::new(&test_table());
+    b.mark = other.mark;
+    let ours = b.label();
+    b.jump(Label::from_u32(theirs.as_u32()));
+    b.place(ours);
+    b.accept();
+    b.finish().expect("a label by its number");
     assert_eq!(
       refused(|b| {
         let here = b.label();

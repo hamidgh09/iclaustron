@@ -1431,12 +1431,16 @@ seen by the author: its names and its shape are Q22.
   warn of, and Q23.
 - **Labels**: `label()` hands out a `Label`, `place(label)` puts it
   before the next instruction, once. A jump may come before or after
-  its label is placed; one after goes backwards. A label's number has
-  its builder's mark in its upper 16 bits and its number in the
-  builder below, so one of another builder is refused
+  its label is placed; one after goes backwards. A `Label` carries
+  its builder's identity, a 64-bit count no two builders of a
+  process share, so one of another builder is refused
   (`IC_ERROR_BAD_PROGRAM`) and not taken for a label of the same
-  number here; the marks go round after 65 534 builders. A builder
-  hands out 65 536 labels at most.
+  number here. The number the C API passes for a label has room for
+  less: its builder's mark in its upper 16 bits and its number in
+  the builder below. The marks go round after 65 534 builders, so in
+  C a label of another builder is refused by its mark, and one of a
+  builder made 65 534 builders before or after is not known from
+  ours. A builder hands out 65 536 labels at most.
 - **Jumps**: `jump(to)`, `jump_if(cmp, a, b, to)` with the `Cmp` of
   conditions, `jump_if_null(reg, to)`, `jump_if_value(reg, to)`. Since
   phase 11.9, `jump_if_like(column, pattern, to)` and

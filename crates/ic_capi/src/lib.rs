@@ -7668,7 +7668,11 @@ pub unsafe extern "C" fn ic_instructions_free(
 }
 
 /// A new label, to be placed once and jumped to from anywhere, before
-/// or after it is placed; `IC_PROGRAM_NONE` for a null builder.
+/// or after it is placed; `IC_PROGRAM_NONE` for a null builder. It is
+/// this builder's alone, and another builder refuses it
+/// (`IC_ERROR_BAD_PROGRAM`) by the mark in its upper 16 bits; the
+/// marks go round, so a builder made 65,534 builders after this one
+/// cannot tell it from its own.
 ///
 /// # Safety
 ///

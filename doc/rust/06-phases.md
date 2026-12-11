@@ -2755,7 +2755,9 @@ row it inserts. A plain insert takes no program there either.
   out the condition `stop_after` gave (11.15), which could fail it;
   `Program::key_code_into`. Outputs (11.16) are an operation's only
   once its whole row is read, and a request run again shows none of
-  its last run's.
+  its last run's. A `Label` (11.5) carries its builder's 64-bit
+  identity beside the 16-bit mark, which builders share after
+  65 534 of them; the C API's number keeps the mark alone.
 - Not in it: a program on a write through a unique index or of a row
   with blob values, which run no program; the instructions that work
   in memory on a new row's columns, which are mostly NULL there and
