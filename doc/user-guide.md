@@ -980,6 +980,8 @@ ret = ic_program_assign_if(b, val_id, step, is_new);
 ret = ic_program_assign_if(b, val_id, ic_program_add(b, val, step),
                            ic_program_not(b, is_new));
 ret = ic_program_builder_finish_no_condition(b, &counter);
+ret = ic_apid_query_set_program(conn, query, counter);
+ret = ic_apid_query_set_input(conn, query, 0, 5);
 
 ic_write_key_args_init(&args, sizeof(args));
 args.kind = IC_WRITE_KIND_WRITE;
@@ -1002,6 +1004,12 @@ ret = ic_apid_conn_write_key(conn, query, trans, &args);
 - `inserts()` is false wherever the program is not running on a new
   row: on an update, a read, a delete or a scan, and on a write
   without `program_on_insert`.
+- A constant that `assign` always assigns, with no condition, is not
+  worked out by the program: it is written after it, with the write's
+  values, and so would go into an inserted row even where the program
+  is left out. A write with such a program must ask for
+  `program_on_insert` (`IC_ERROR_NOT_SUPPORTED` when the operation is
+  defined otherwise); or put the constant in the write's own row.
 - Only a write with a program can ask for `program_on_insert`
   (`IC_ERROR_NOT_SUPPORTED` when the operation is defined). An insert
   takes no program at all, and neither does a write through a unique
@@ -1040,7 +1048,8 @@ let filter = b.finish(Some(top))?;
 - A condition that is unknown, from a NULL, does not stop it.
 - A program has one such condition (`IC_ERROR_BAD_PROGRAM` at the
   finish for a second).
-- A key operation runs the program as if this were not said.
+- A key operation runs the program as if this were not said: the
+  condition is not worked out there, so it cannot fail one.
 - A continuous scan does not take the program
   (`IC_ERROR_NOT_SUPPORTED` when it is started): RonDB 26.10 aborts
   the data node on it. `Program::stops()` (`ic_program_stops`) says

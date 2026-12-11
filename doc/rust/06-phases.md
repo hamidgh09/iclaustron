@@ -2749,6 +2749,13 @@ row it inserts. A plain insert takes no program there either.
   and reads after, a refusal that leaves no row); both builders; what
   the define refuses; a request's operations through an executor. The
   C API has a test of its own for the same through the header.
+- After the review (2026-12-04): a write without `program_on_insert`
+  refuses a program with constants written after it, which an insert
+  would take with the program left out. A key operation's code leaves
+  out the condition `stop_after` gave (11.15), which could fail it;
+  `Program::key_code_into`. Outputs (11.16) are an operation's only
+  once its whole row is read, and a request run again shows none of
+  its last run's.
 - Not in it: a program on a write through a unique index or of a row
   with blob values, which run no program; the instructions that work
   in memory on a new row's columns, which are mostly NULL there and

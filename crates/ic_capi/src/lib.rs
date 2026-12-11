@@ -689,7 +689,9 @@ pub struct IcWriteKeyArgs {
   /// RonDB: not 0 for a write whose program runs on a row the write
   /// inserts too, filled with its columns' defaults first; with 0, the
   /// default, only the values are written there and the program is left
-  /// out. Only for `IC_WRITE_KIND_WRITE` with a program.
+  /// out. Only for `IC_WRITE_KIND_WRITE` with a program. A write whose
+  /// program always assigns a constant (`ic_program_assign`) must set
+  /// it: such a constant is written with the values, program or none.
   pub program_on_insert: u32,
   /// Called when the query completes, or NULL for the executed list:
   /// an `IC_APID_CALLBACK`.

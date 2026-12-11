@@ -197,7 +197,9 @@ pub struct WriteKeyArgs {
   /// RonDB: a write's program runs on a row the write inserts too,
   /// filled with its columns' defaults first; without this only the
   /// values are written there, and the program is left out. Only for
-  /// a write with a program (`IC_ERROR_NOT_SUPPORTED` otherwise).
+  /// a write with a program (`IC_ERROR_NOT_SUPPORTED` otherwise). A
+  /// write whose program always assigns a constant must ask for it:
+  /// such a constant is written with the values, program or none.
   pub program_on_insert: bool,
   /// Anything, given back with the completed query.
   pub user_ref: usize,
@@ -998,18 +1000,21 @@ impl ApidQuery {
         mask = program.outputs();
       }
     }
+    // The outputs are the query's only once the whole row is read.
+    let mut outputs = self.outputs;
     if mask != 0 {
-      words = crate::program::split_outputs(words, mask, &mut self.outputs)?;
-      self.outputs_read = mask;
+      words = crate::program::split_outputs(words, mask, &mut outputs)?;
     }
     if self.execution.reads_after {
       if let Some(rec) = &self.after_rec {
         crate::row_codec::unpack_row(rec, words, &mut self.after_row)?;
       }
-      // An update or a delete that read its outputs alone.
-      return Ok(());
+      // An update or a delete may have read its outputs alone.
+    } else {
+      crate::row_codec::unpack_row(&self.attr_rec, words, &mut self.attr_row)?;
     }
-    crate::row_codec::unpack_row(&self.attr_rec, words, &mut self.attr_row)?;
+    self.outputs = outputs;
+    self.outputs_read = mask;
     Ok(())
   }
 }

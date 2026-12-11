@@ -1580,10 +1580,12 @@ impl ApidConnection {
     let (start, end) = receiver.row_span(at);
     receiver.next_row += 1;
     let receiver_id = receiver.id;
+    // The outputs are the scan's only once the whole row is read.
+    let mut outputs = scan.outputs;
     let (range_no, words) = split_front(
       &receiver.rows[start..end],
       scan.outputs_mask,
-      &mut scan.outputs,
+      &mut outputs,
       scan.reads_range_no,
       single_no,
     )?;
@@ -1591,6 +1593,7 @@ impl ApidConnection {
       Some(row) => row_codec::unpack_row(&scan.rec, words, row)?,
       None => row_codec::unpack_row(&scan.rec, words, &mut scan.row)?,
     };
+    scan.outputs = outputs;
     scan.range_no = range_no;
     scan.rows_read += 1;
     scan.last_read = Some((place, receiver_id));

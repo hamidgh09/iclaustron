@@ -1125,6 +1125,14 @@ impl ApidConnection {
       {
         return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
       }
+      // A constant the program always assigns is written after it, with
+      // the write's values, and so would go into a row the write inserts
+      // even where the program does not run there.
+      let after = matches!(query.program(), Some(p) if !p.updates().is_empty());
+      if operation == key_ops::IC_OP_WRITE && after && !flags.program_on_insert
+      {
+        return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
+      }
       flags.interpreted = true;
       // An update or a delete whose program has outputs reads them
       // after it, so a row comes back as for reads after.
@@ -2723,7 +2731,7 @@ fn build_interpreted_section(
   }
   section.end_part();
   match program {
-    Some(program) => program.code_into(refusal, section.out()),
+    Some(program) => program.key_code_into(refusal, section.out()),
     // Reads after an update with no program: one that accepts.
     None => section.out().push(interp::IC_INSN_ACCEPT),
   }
@@ -2895,6 +2903,33 @@ mod tests {
     assert_ne!(flags.flags_word() & (1 << 27), 1 << 27);
     flags.program_on_insert = true;
     assert_eq!(flags.flags_word() & (1 << 27), 1 << 27);
+  }
+
+  #[test]
+  fn outputs_are_a_querys_only_once_its_whole_row_is_read() {
+    use crate::program::ProgramBuilder;
+    // A program that gives output 0 = val, on a read.
+    let t = crate::program::test_table();
+    let key_rec = Record::default_for(&t, Some(&[0])).expect("key");
+    let attr_rec = Record::default_for(&t, Some(&[1])).expect("attr");
+    let mut b = ProgramBuilder::new(&t);
+    let val = b.column(1);
+    b.output(0, val);
+    let p = b.finish(None).expect("finish");
+    let mut query = ApidQuery::new(&t, &key_rec, &attr_rec).expect("query");
+    query.set_program(Some(&p)).expect("program");
+    query.execution.is_read = true;
+    query.execution.flags.interpreted = true;
+    // The output, then what is no row.
+    query.execution.row = vec![0xffb0_0008, 5, 0, 0xdead_beef];
+    assert!(query.take_row().is_err());
+    assert_eq!(query.output(0), None);
+    // An update that read its output alone has it.
+    query.execution.is_read = false;
+    query.execution.reads_after = true;
+    query.execution.row = vec![0xffb0_0008, 5, 0];
+    query.take_row().expect("the row");
+    assert_eq!(query.output(0), Some(5));
   }
 
   #[test]

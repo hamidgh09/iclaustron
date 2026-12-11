@@ -1303,6 +1303,13 @@ between them, without subroutine ids for the caller to keep:
     nothing read (`output(n)` none, `result_len()` 0), not as an
     error.
 
+  A third came of the review (2026-12-04): a constant the builder's
+  `assign` always assigns travels with the values written after the
+  program, not in it, so the data node would put it into an inserted
+  row even with the program left out. A write whose program has such
+  constants is refused unless it asks for `program_on_insert`
+  (`IC_ERROR_NOT_SUPPORTED`).
+
   In C: `program_on_insert` in `IC_WRITE_KEY_ARGS`,
   `ic_request_set_program_on_insert(request, op, on_insert)`,
   `ic_instructions_load_op_type(b, reg)`, `ic_program_inserts(b)`,

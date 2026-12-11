@@ -17776,6 +17776,37 @@ fn last_a_key_operation_takes_a_last_row_as_any_other() {
   assert_eq!(t.get(query.attr_row(), "val"), "5");
   conn.close_transaction(tid).expect("close");
 
+  // A condition to stop is a scan's alone: one that would fail, a
+  // division by input 0, which is 0, is not worked out for a key read.
+  let mut b = ProgramBuilder::new(&t.def);
+  let v = b.column(val);
+  let by = b.input(0);
+  let part = b.divide(v, by);
+  let zero = b.integer(0);
+  let stop = b.compare(Cmp::Gt, part, zero);
+  b.stop_after(stop);
+  let divides = b.finish(None).expect("the program");
+  let query = conn.query_mut(reader).expect("the query");
+  query.set_program(Some(&divides)).expect("the program");
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  conn.read_key(reader, tid, &read).expect("the read");
+  conn.commit_transaction(tid).expect("commit");
+  assert_eq!(finish(&mut conn, tid), CommitState::Committed);
+  let query = conn.query(reader).expect("the query");
+  assert!(query.error().is_none(), "{:?}", query.error());
+  assert_eq!(t.get(query.attr_row(), "val"), "5");
+  conn.close_transaction(tid).expect("close");
+  // A scan does work it out, and fails on it (887).
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .set_scan_program(scan, Some(&divides))
+    .expect("the program");
+  let (_, _, error) = scan_ids(&mut conn, &t, scan, &ScanArgs::default());
+  assert_eq!(error.map(|e| e.code), Some(887));
+  conn.free_scan(scan).expect("free the scan");
+
   // An update whose program says where a scan would stop writes its
   // column all the same: val = val + 10 on row 5, whose val is 5.
   let mut b = ProgramBuilder::new(&t.def);
@@ -18679,9 +18710,60 @@ fn wr_a_write_runs_its_program_on_the_row_it_inserts_when_asked() {
   assert_eq!(conn.query(qid).expect("the query").output(0), None);
   assert_eq!(wr_row(64).as_deref(), Some("NULL,7,42"));
 
-  // Only a write with a program can ask for it on an insert.
+  // A constant always assigned is written after the program, with the
+  // write's values: n = 55 goes into the row the write makes and into
+  // the one it finds.
+  let mut fifty_five = t.row();
+  t.put(&mut fifty_five, "n", "55");
+  let mut b = ProgramBuilder::new(&t.def);
+  let k = b.constant(&t.rec, &fifty_five, n);
+  b.assign(n, k);
+  let constant = b.finish(None).expect("the program");
+  assert!(!constant.updates().is_empty());
+  write.id = 65;
+  write.on_insert = true;
+  for _ in 0..2 {
+    let (state, _, error) = wr_run(&mut conn, &t, &constant, &write);
+    assert_eq!(state, CommitState::Committed, "{:?}", error);
+    assert_eq!(wr_row(65).as_deref(), Some("NULL,55,42"));
+  }
+  // Where the program is not to run on an insert the constant would go
+  // into the new row all the same, so the write is refused; an update
+  // takes the program.
   let key_rec = record_over(&t, &["id"]);
   let attr_rec = record_over(&t, &["id", "w"]);
+  for (kind, taken) in [(WriteKind::Write, false), (WriteKind::Update, true)] {
+    let qid = conn
+      .create_query(&t.def, &key_rec, &attr_rec)
+      .expect("a query");
+    let query = conn.query_mut(qid).expect("the query");
+    query.set_program(Some(&constant)).expect("the program");
+    text_row::put_value(&key_rec, 0, "8", query.key_row_mut()).expect("id");
+    put_into(&t, &attr_rec, query.attr_row_mut(), "id", "8");
+    put_into(&t, &attr_rec, query.attr_row_mut(), "w", "1");
+    let tid = conn
+      .start_transaction(TransactionHint::Any, Some(&t.def))
+      .expect("a transaction");
+    let args = WriteKeyArgs {
+      kind,
+      ..WriteKeyArgs::default()
+    };
+    let defined = conn.write_key(qid, tid, &args);
+    if taken {
+      defined.expect("define the update");
+      conn.commit_transaction(tid).expect("commit");
+      assert_eq!(finish(&mut conn, tid), CommitState::Committed);
+    } else {
+      let e = defined.expect_err("refused");
+      assert_eq!(e.code, err::IC_ERROR_NOT_SUPPORTED);
+      conn.rollback_transaction(tid).expect("roll back");
+      finish(&mut conn, tid);
+    }
+    conn.close_transaction(tid).expect("close");
+  }
+  assert_eq!(wr_row(8).as_deref(), Some("80,55,1"));
+
+  // Only a write with a program can ask for it on an insert.
   for (kind, has_program) in [
     (WriteKind::Update, true),
     (WriteKind::Insert, true),

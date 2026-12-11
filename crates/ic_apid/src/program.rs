@@ -614,7 +614,8 @@ impl ProgramBuilder {
   /// on, each to a last row of its own, so a scan of a table of several
   /// partitions may return a row from each. A condition that is unknown,
   /// from a NULL, does not stop it. A key operation runs the program as
-  /// if this were not said. A program has one such condition
+  /// if this were not said: the condition is not worked out there, so
+  /// it cannot fail one. A program has one such condition
   /// (`IC_ERROR_BAD_PROGRAM` for a second). A continuous scan does not
   /// take the program (`IC_ERROR_NOT_SUPPORTED`): RonDB 26.10 aborts the
   /// data node on it.
@@ -634,6 +635,40 @@ impl ProgramBuilder {
     if let Some(e) = self.error {
       return Err(e);
     }
+    let c = self.compile(top, true)?;
+    // A key operation's code is without the condition to stop, which
+    // it would otherwise work out for nothing, and might fail on.
+    let mut key_code = None;
+    if self.stop.is_some() {
+      let key = self.compile(top, false)?;
+      key_code = Some((key.w.words().to_vec(), key.refusals));
+    }
+    let mut outputs: u32 = 0;
+    for (output, _) in &self.outputs {
+      outputs |= 1 << output;
+    }
+    Ok(Arc::new(Program {
+      table: Arc::clone(&self.table),
+      code: c.w.words().to_vec(),
+      refusals: c.refusals,
+      key_code,
+      updates: c.updates,
+      inputs: c.inputs,
+      writes: !self.assignments.is_empty(),
+      own_codes: !self.checks.is_empty(),
+      stops: self.stop.is_some(),
+      outputs,
+      uses_disk: self.uses_disk(),
+    }))
+  }
+
+  /// The program's instructions, with its condition to stop a scan's
+  /// fragment if `stops`.
+  fn compile(
+    &self,
+    top: Option<Cond>,
+    stops: bool,
+  ) -> Result<Compiler<'_>, IcError> {
     let mut c = Compiler {
       b: self,
       w: ProgramWriter::new(),
@@ -641,6 +676,7 @@ impl ProgramBuilder {
       updates: Vec::new(),
       inputs: 0,
       terms: 0,
+      stops,
     };
     // Each check jumps to its own refusal, placed after the rest.
     let mut missed: Vec<Label> = Vec::with_capacity(self.checks.len());
@@ -688,22 +724,7 @@ impl ProgramBuilder {
       return Err(IcError::new(err::IC_ERROR_CONDITION_TOO_COMPLEX));
     }
     c.w.finish()?;
-    let mut outputs: u32 = 0;
-    for (output, _) in &self.outputs {
-      outputs |= 1 << output;
-    }
-    Ok(Arc::new(Program {
-      table: Arc::clone(&self.table),
-      code: c.w.words().to_vec(),
-      refusals: c.refusals,
-      updates: c.updates,
-      inputs: c.inputs,
-      writes: !self.assignments.is_empty(),
-      own_codes: !self.checks.is_empty(),
-      stops: self.stop.is_some(),
-      outputs,
-      uses_disk: self.uses_disk(),
-    }))
+    Ok(c)
   }
 
   /// True if a column the builder reads or assigns is kept on disk.
@@ -799,6 +820,10 @@ pub struct Program {
   /// Where the condition's `REFUSE` words are, for another code; the
   /// checks' are not among them.
   refusals: Vec<u32>,
+  /// The instructions a key operation runs, and their `REFUSE` words,
+  /// where they are not the scan's: a program with a condition to stop
+  /// a fragment, which a key operation leaves out.
+  key_code: Option<(Vec<u32>, Vec<u32>)>,
   /// The updates after the program, as a write sends them.
   updates: Vec<u32>,
   /// The inputs it reads, a bit each.
@@ -836,6 +861,7 @@ impl Program {
       table: parts.table,
       code: parts.code,
       refusals: parts.refusals,
+      key_code: None,
       updates: Vec::new(),
       inputs: parts.inputs,
       writes: parts.writes,
@@ -907,12 +933,32 @@ impl Program {
   /// Its instructions, appended to `out`, its condition refusing with
   /// `refusal`; a check refuses with its own code whatever that is.
   pub fn code_into(&self, refusal: u16, out: &mut Vec<u32>) {
+    Program::patched_into(&self.code, &self.refusals, refusal, out);
+  }
+
+  /// As [`code_into`](Self::code_into), for a key operation: without
+  /// the condition to stop a scan's fragment, if the program has one.
+  pub fn key_code_into(&self, refusal: u16, out: &mut Vec<u32>) {
+    match &self.key_code {
+      Some((code, refusals)) => {
+        Program::patched_into(code, refusals, refusal, out);
+      }
+      None => self.code_into(refusal, out),
+    }
+  }
+
+  fn patched_into(
+    code: &[u32],
+    refusals: &[u32],
+    refusal: u16,
+    out: &mut Vec<u32>,
+  ) {
     let start = out.len();
-    out.extend_from_slice(&self.code);
+    out.extend_from_slice(code);
     if refusal == interp::IC_REFUSE_NO_ROW {
       return;
     }
-    for &at in &self.refusals {
+    for &at in refusals {
       let word = &mut out[start + at as usize];
       *word = (*word & 0xFFFF) | ((refusal as u32) << 16);
     }
@@ -1034,6 +1080,8 @@ struct Compiler<'a> {
   updates: Vec<u32>,
   inputs: u32,
   terms: usize,
+  /// The builder's condition to stop a fragment is compiled.
+  stops: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -1736,7 +1784,8 @@ impl<'a> Compiler<'a> {
   /// The row passes: as its fragment's last where the builder's
   /// condition to stop is true, else as any other.
   fn accept(&mut self) -> Result<(), IcError> {
-    if let Some(stop) = self.b.stop {
+    let stop = if self.stops { self.b.stop } else { None };
+    if let Some(stop) = stop {
       let tree = self.normalize(stop, false, 0)?;
       let go_on = self.w.new_label();
       self.cond(&tree, go_on, false)?;
@@ -2652,6 +2701,44 @@ mod tests {
   }
 
   #[test]
+  fn a_key_operation_leaves_the_condition_to_stop_out() {
+    // val > 10, stopping where val divided by input 0 is above 1: a
+    // scan's code has the division and the last row's end.
+    let build = |stops: bool| {
+      let mut f = Fixture::new();
+      let top = f.compare_int(Cmp::Gt, VAL, 10);
+      if stops {
+        let v = f.b.column(VAL);
+        let by = f.b.input(0);
+        let part = f.b.divide(v, by);
+        let one = f.b.integer(1);
+        let stop = f.b.compare(Cmp::Gt, part, one);
+        f.b.stop_after(stop);
+      }
+      f.b.finish(Some(top)).expect("finish")
+    };
+    let stops = build(true);
+    let plain = build(false);
+    assert!(stops.stops());
+    assert!(stops.words().contains(&0x16));
+    for refusal in [interp::IC_REFUSE_NO_ROW, interp::IC_REFUSE_CONDITION] {
+      // A key operation's is the program's without the condition.
+      let mut key: Vec<u32> = Vec::new();
+      stops.key_code_into(refusal, &mut key);
+      let mut want: Vec<u32> = Vec::new();
+      plain.code_into(refusal, &mut want);
+      assert_eq!(key, want);
+      assert!(!key.contains(&0x16));
+      // A program with none has one code for both.
+      let mut key: Vec<u32> = Vec::new();
+      plain.key_code_into(refusal, &mut key);
+      assert_eq!(key, want);
+    }
+    // The inputs are the whole program's, so one set serves both.
+    assert_eq!(stops.inputs(), 1);
+  }
+
+  #[test]
   fn an_output_is_given_once_the_row_has_passed() {
     // Output 3 = val: the column into R0, and R0 out, before the
     // ACCEPT.
@@ -2682,15 +2769,13 @@ mod tests {
     assert_eq!(p.inputs(), 0b100);
     let mut first_output = 0;
     let mut write = 0;
-    let mut at = 0;
-    for &word in p.words() {
+    for (at, &word) in p.words().iter().enumerate() {
       if word == 0x0000_803B && first_output == 0 {
         first_output = at;
       }
       if word == ((VAL << 16) | 2) {
         write = at;
       }
-      at += 1;
     }
     assert!(first_output > 0 && write > first_output, "{:x?}", p.words());
     let row = [Some(1), Some(11), None, None, None, Some(0), None];

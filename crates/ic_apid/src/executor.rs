@@ -594,6 +594,7 @@ impl KeyOp {
     self.error = None;
     self.error_data = 0;
     self.result_len = 0;
+    self.outputs_read = 0;
     self.query = None;
   }
 }
@@ -2615,6 +2616,23 @@ mod tests {
     request.reset_outcome();
     assert_eq!(request.commit_state(), CommitState::Started);
     assert!(request.error().is_none());
+  }
+
+  #[test]
+  fn a_request_run_again_has_none_of_its_last_runs_outputs() {
+    let t = crate::program::test_table();
+    let rec = Record::default_for(&t, None).expect("record");
+    let shape = OpShape::new(&t, &rec, &rec).expect("shape");
+    let mut op = KeyOp::read(&shape, ReadKind::Committed);
+    op.outputs[3] = 7;
+    op.outputs_read = 0b1000;
+    assert_eq!(op.output(3), Some(7));
+    let mut request = Request::new();
+    request.push(op);
+    // As a run begins: one that fails before its query completes must
+    // not show what the run before gave.
+    request.reset_outcome();
+    assert_eq!(request.ops()[0].output(3), None);
   }
 
   #[test]

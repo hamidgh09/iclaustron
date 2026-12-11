@@ -670,20 +670,24 @@ impl ScanReader {
           }
           let end = batch.row_ends[at] as usize;
           self.next_row += 1;
+          // The outputs are the reader's only once the whole row is
+          // read.
+          let mut outputs = self.outputs;
           let (range_no, words) = scan::split_front(
             &batch.rows[start..end],
             self.outputs_mask,
-            &mut self.outputs,
+            &mut outputs,
             self.reads_range_no,
             self.single_no,
           )?;
-          self.range_no = range_no;
           match row.as_deref_mut() {
             Some(into) => row_codec::unpack_row(&self.shape.rec, words, into)?,
             None => {
               row_codec::unpack_row(&self.shape.rec, words, &mut self.row)?
             }
           };
+          self.range_no = range_no;
+          self.outputs = outputs;
           self.rows_read += 1;
           return Ok(true);
         }
